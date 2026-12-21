@@ -39,6 +39,8 @@ python3 scripts/check-sheng-repairs.py --debug
 
 Windows 使用 `python` 也可。两种优化级别均通过 8 组。电池管理 20,214 项，睡眠策略 467 项，盖子 71 项，扫描策略 99 项，跨模块逻辑 79 项，另有 UVC 协议、双摄工作线程和电源通知三组断言。脚本从驱动提取实际函数，主机替代时钟、传感器、USB 和系统通知。曾在亮屏等待期间再次息屏的用例中复现旧唤醒仍执行的问题，修正后该用例和后续再次亮屏均通过。没有编译完整 IOKit 或运行真实中断。
 
+CI 在 package 后还会拆开 `boot-8gb.img` 的 v4 kernel → `UNXNFAT1` → FAT32 → `kernel.macho.adt`，硬检查其中存在 `locationd,a99070,80e26b39,20008052`。用同一个脚本检查此前实机运行的 `menu15` 镜像会因缺少该条目而失败；用已知存在的 `dyld_shared_cache_arm64e.11` 条目对照则通过，确认检查器不是固定报错。
+
 ## 上机核验
 
 以下为带有本分支代码的测试系统中的只读命令，旧镜像没有新增字段。已有无法唤醒记录时，先观察普通锁屏操作，避免反复强制睡眠。保留可启动的原系统和恢复途径。
@@ -49,6 +51,8 @@ sysctl -n kern.unixnu_disp_diag | grep -E '^\[(sleep|power key)'
 sysctl -n kern.unixnu_wifi_diag | head -2
 sysctl -n kern.unixnu_camera_diag
 ```
+
+`hvdcp:` 行新增 `base_ma`（升流前的固件限流）和 `backoff`（是否已降档锁止）。`icl_sets_total`/`icl_tries` 与 `charger:` 的 `lim=` 共同说明写请求是否被接受、读回限制是否变化；`backoff=1` 后本根线不再请求升流。字段为负表示固件未提供该读数，不要当成零。
 
 1. 同充电头、线材、负载和相近电量温度下比较 15 分钟的变化。`usb_mw` 是当次读数估算的输入毫瓦数，负一表示不可用。`delta_mah` 是本次窗口内两路电量计的净变化，可为负。比较前确认 `samples` 递增且 `seconds` 覆盖对照窗口。断线、双电芯读数失效或采样相隔超过 180 秒会重置窗口。不要用型号额定功率判断实测速度。
 2. 锁屏后唤醒，保持未解锁，松开再短按。检查 `from_sleep` 或 `from_blank`、`down` 和 `up` 是否按预期增加。记录 `will`、`sleeps` 和 `woke` 的差异，区分系统恢复与屏幕亮起。

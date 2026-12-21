@@ -251,6 +251,9 @@ jobs:
           shasum -a 256 -c SHA256SUMS
           cat SHA256SUMS
 
+      - name: verify embedded locationd fixup
+        run: python3 device/scripts/verify-sheng-boot.py "${{ steps.refs.outputs.work_dir }}/boot/boot-8gb.img"
+
       - name: images
         uses: actions/upload-artifact@v4
         with:

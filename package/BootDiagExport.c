@@ -345,7 +345,7 @@ extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
-extern volatile int32_t native_hvdcp_stats[15] __attribute__((weak_import));
+extern volatile int32_t native_hvdcp_stats[17] __attribute__((weak_import));
 extern int32_t sheng_charge_flow[5] __attribute__((weak_import));
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -390,10 +390,10 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
   }
   if (&native_hvdcp_stats && native_hvdcp_stats[0]) {
     static const char f_hv[] BDE_DC =
-      "hvdcp: cells=%d/%d match=%d fast=%d quick=%d pumps=%d/%d bus_current=%d/%d bus_voltage=%d battery_voltage=%d icl_sets_total=%d icl_tries=%d cycle=%d\n";
+      "hvdcp: cells=%d/%d match=%d fast=%d quick=%d pumps=%d/%d bus_current=%d/%d bus_voltage=%d battery_voltage=%d icl_sets_total=%d icl_tries=%d cycle=%d base_ma=%d backoff=%d\n";
     const volatile int32_t *h = native_hvdcp_stats;
     int n = snprintf(text + at, sizeof text - at, f_hv,
-                     h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14]);
+                     h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15], h[16]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_charger_auth_stats) {

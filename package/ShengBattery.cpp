@@ -75,7 +75,7 @@ extern "C" {volatile int32_t native_battery_raw[10];}
 // BmSmartChg read-back low nibble; [14] limit sets | tries << 8 | port type << 16, [15] last limit result
 extern "C" {volatile int32_t native_charger_stats[16];}
 extern "C" {volatile int32_t native_charger_auth_stats[32];}
-extern "C" {volatile int32_t native_hvdcp_stats[15];}
+extern "C" {volatile int32_t native_hvdcp_stats[17];}
 extern "C" {int32_t sheng_charge_flow[5];}
 
 #define SHENG_BAT_DC __attribute__((section("__DATA_CONST,__const")))
@@ -412,6 +412,8 @@ class ShengBattery : public IOPMPowerSource {
             native_hvdcp_stats[12] = (int32_t)bm.limit_sets;
             native_hvdcp_stats[13] = (int32_t)bm.limit_tries;
             native_hvdcp_stats[14] = (int32_t)bm.cycles_done;
+            native_hvdcp_stats[15] = (int32_t)(bm.limit_baseline_ua / 1000u);
+            native_hvdcp_stats[16] = bm.limit_backoff;
             native_hvdcp_stats[0] = 1;
         }
     }
