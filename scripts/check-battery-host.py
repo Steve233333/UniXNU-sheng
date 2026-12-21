@@ -39,6 +39,7 @@ REQUIRED_BATTERY_TOKENS = (
     'sheng_charge_ucsi_remaining_ms',
     'sheng_charge_ucsi_should_reconnect',
     'maybeStartUcsi(true)',
+    'const int auth_type = xm_pd ? real_type : (pd_sink ? 6 : 5);',
 )
 
 battery_src = (PACKAGE / 'ShengBattery.cpp').read_text()

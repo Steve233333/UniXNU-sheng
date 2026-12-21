@@ -169,7 +169,8 @@ class ShengBattery : public IOPMPowerSource {
         const int real_type = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
         const int xm_pd = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0 &&
                           real_type >= 6 && real_type <= 8;
-        sheng_charge_auth_observe(&auth, connected, (pd_sink || xm_pd) ? 6 : 5, now);
+        const int auth_type = xm_pd ? real_type : (pd_sink ? 6 : 5);
+        sheng_charge_auth_observe(&auth, connected, auth_type, now);
         return true;
     }
 

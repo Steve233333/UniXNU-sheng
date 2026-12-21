@@ -7,6 +7,9 @@
  * SharkyWoA/QcomAudio qcom_battmgr_mipps.c (8531b88) and xiaomi-mipps-auth.
  * The firmware owns PD/PPS contracts, charge pumps, current limits and thermal regulation. */
 #define SHENG_CHARGE_REQUEST_BYTES 52u
+#define SHENG_CHARGE_DISCOVERY_MAX_TRIES 8u
+#define SHENG_CHARGE_PDO2_FIXED_PD_TRIES 2u
+#define SHENG_CHARGE_DISCOVERY_WAIT_MS 300u
 enum {
     ChargeIdle, ChargeGaugeCheck, ChargeGaugeChallenge, ChargeGaugeDigest, ChargeGaugeMark,
     ChargeAdapterCheck, ChargeHostRole, ChargeVdmWrite, ChargeVdmState, ChargeVdmDigest,
@@ -34,7 +37,9 @@ typedef struct {
     int32_t result, last_result, host_ready;
     uint8_t online, enabled, slave, tries, seed_index, vdm_command, diagnostic_cursor, diagnostic_due, cancelled;
     uint8_t mipps_attempts, id_tries, fg1_late_done, fg1_failed, pdo2_reprobes;
+    uint8_t discovery_tries, host_failed, host_fallback, last_usb_type, pps_reprobed;
     uint64_t fg1_late_due_ms, pdo2_reprobe_due_ms;
+    uint32_t discovery_waits, host_fallbacks;
     uint8_t challenge[32], expected[32];
 } ShengChargeAuth;
 

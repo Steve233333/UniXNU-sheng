@@ -11,7 +11,6 @@ enum {
     Fg1LateRetryDelayMs = 15000,
     HostRoleTimeoutMs = 3000,
     HostRoleSettleMs = 200,
-    Pdo2SvidRetryMs = 500,
     Pdo2ReprobeBaseMs = 15000,
     Pdo2MaxReprobes = 3,
     VdmPollIntervalMs = 20,
@@ -88,6 +87,9 @@ static void retry_mipps_or_diag(ShengChargeAuth *a, int result, uint64_t now) {
         a->retries++;
         a->tries = 0;
         a->id_tries = 0;
+        a->discovery_tries = 0;
+        a->host_failed = 0;
+        a->host_fallback = 0;
         a->result = 0;
         a->diagnostic_valid &= ~(1u << ChargePdo2);
         a->state = ChargeAdapterCheck;
@@ -171,13 +173,38 @@ void sheng_charge_auth_observe(ShengChargeAuth *a, int online, int usb_type, uin
     }
     if (!a->enabled || !pd) return;
     if (!a->online) {
-        a->online = 1; a->generation++; a->state = ChargeGaugeCheck; a->due_ms = now;
-    } else if (a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done &&
-               a->fg1_late_due_ms > now) {
-        /* SharkyWoA: allow immediate late FG1 retry upon charger attach. */
-        a->fg1_late_due_ms = now;
-    } else if (a->state == ChargeDone || a->state == ChargeFailed) {
-        a->diagnostic_due = 1;
+        a->online = 1;
+        a->last_usb_type = (uint8_t)usb_type;
+        a->generation++;
+        a->state = ChargeGaugeCheck;
+        a->due_ms = now;
+    } else {
+        const uint8_t previous_type = a->last_usb_type;
+        if ((uint8_t)usb_type > a->last_usb_type) a->last_usb_type = (uint8_t)usb_type;
+        if (usb_type == 8 && previous_type < 8u && !a->pps_reprobed &&
+            (a->state == ChargeDone || a->state == ChargeFailed) && !a->adapter_verified) {
+            /* A fixed-PD (6/7) attachment can settle into PD_PPS (8) after the
+             * first discovery attempt. Re-probe PDO2/SVID once on that transition
+             * instead of waiting for a replug or a background PDO2 timer. */
+            a->pps_reprobed = 1;
+            a->discovery_tries = 0;
+            a->mipps_attempts = 0;
+            a->pdo2_reprobes = 0;
+            a->pdo2_reprobe_due_ms = 0;
+            a->host_failed = 0;
+            a->host_fallback = 0;
+            a->diagnostic_due = 0;
+            a->diagnostic_valid &= ~((1u << ChargeAdapterSvid) | (1u << ChargePdo2));
+            a->result = 0;
+            a->state = ChargeAdapterCheck;
+            a->due_ms = now;
+        } else if (a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done &&
+                   a->fg1_late_due_ms > now) {
+            /* SharkyWoA: allow immediate late FG1 retry upon charger attach. */
+            a->fg1_late_due_ms = now;
+        } else if (a->state == ChargeDone || a->state == ChargeFailed) {
+            a->diagnostic_due = 1;
+        }
     }
 }
 uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SHENG_CHARGE_REQUEST_BYTES]) {
@@ -187,6 +214,10 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
         a->pdo2_reprobe_due_ms = 0;
         a->pdo2_reprobes++;
         a->tries = 0;
+        a->discovery_tries = 0;
+        a->host_failed = 0;
+        a->host_fallback = 0;
+        a->mipps_attempts = 0;
         a->diagnostic_valid &= ~(1u << ChargePdo2);
         a->result = 0;
         a->state = ChargeAdapterCheck;
@@ -221,7 +252,11 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
         return scalar(a, out, Get, a->diagnostic_valid & (1u << ChargePdo2) ? 0x17 : 0x19, 0);
     case ChargeHostRole:
         if (a->host_ready > 0) {
-            a->tries = 0; a->state = ChargeAdapterCheck; a->due_ms = now + HostRoleSettleMs;
+            a->tries = 0;
+            a->host_failed = 0;
+            a->host_fallback = 0;
+            a->state = ChargeAdapterCheck;
+            a->due_ms = now + HostRoleSettleMs;
             return 0;
         }
         /* Active DP Alt-Mode guard (-16): abort cleanly without disrupting display output. */
@@ -229,9 +264,16 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
             diagnostics(a, -16);
             return sheng_charge_auth_next(a, now, out);
         }
-        /* SharkyWoA: on SET_UOR error or 3000 ms timeout, fall back to probing SVID (0x17). */
+        /* SharkyWoA: on SET_UOR error or 3000 ms timeout, probe SVID (0x17)
+         * first. If a fixed-role wall brick or 6 A A-to-C cable also leaves
+         * SVID at zero, the SVID path below falls through to direct UVDM. */
         if (a->host_ready < 0 || now >= a->deadline_ms) {
-            a->tries = 0; a->state = ChargeAdapterCheck; a->due_ms = now;
+            a->tries = 0;
+            a->discovery_tries = 0;
+            a->host_failed = 1;
+            a->host_fallback = 0;
+            a->state = ChargeAdapterCheck;
+            a->due_ms = now;
             return sheng_charge_auth_next(a, now, out);
         }
         a->due_ms = now + 50; return 0;
@@ -293,6 +335,10 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         a->pdo2_reprobe_due_ms = 0;
         a->pdo2_reprobes++;
         a->tries = 0;
+        a->discovery_tries = 0;
+        a->host_failed = 0;
+        a->host_fallback = 0;
+        a->mipps_attempts = 0;
         a->diagnostic_valid &= ~(1u << ChargePdo2);
         a->result = 0;
         a->state = ChargeAdapterCheck;
@@ -337,10 +383,17 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         break;
     case ChargeAdapterCheck:
         if (a->property == 0x19) {
-            if (!value && a->tries < 5) {
-                a->tries++; a->retries++; a->due_ms = now + Pdo2SvidRetryMs;
+            const uint8_t max_tries = a->last_usb_type >= 8u
+                                          ? (uint8_t)SHENG_CHARGE_DISCOVERY_MAX_TRIES
+                                          : (uint8_t)SHENG_CHARGE_PDO2_FIXED_PD_TRIES;
+            if (!value && a->discovery_tries < max_tries) {
+                a->discovery_tries++;
+                a->discovery_waits++;
+                a->retries++;
+                a->due_ms = now + SHENG_CHARGE_DISCOVERY_WAIT_MS;
                 break;
             }
+            a->discovery_tries = 0;
             a->diagnostic[ChargePdo2] = (int32_t)value; a->diagnostic_valid |= 1u << ChargePdo2;
             a->tries = 0;
             if (!value) {
@@ -352,18 +405,41 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
             } else {
                 a->pdo2_reprobes = 0;
                 a->pdo2_reprobe_due_ms = 0;
-                a->state = ChargeHostRole; a->host_ready = 0; a->deadline_ms = now + HostRoleTimeoutMs;
+                a->host_failed = 0;
+                a->host_fallback = 0;
+                a->state = ChargeHostRole;
+                a->host_ready = 0;
+                a->deadline_ms = now + HostRoleTimeoutMs;
             }
         } else {
-            if (!value && a->tries < 5) {
-                a->tries++; a->retries++; a->due_ms = now + Pdo2SvidRetryMs;
+            if (!value && a->discovery_tries < SHENG_CHARGE_DISCOVERY_MAX_TRIES) {
+                a->discovery_tries++;
+                a->discovery_waits++;
+                a->retries++;
+                a->due_ms = now + SHENG_CHARGE_DISCOVERY_WAIT_MS;
                 break;
             }
+            a->discovery_tries = 0;
             a->diagnostic[ChargeAdapterSvid] = (int32_t)value; a->diagnostic_valid |= 1u << ChargeAdapterSvid;
             a->tries = 0;
-            if (value != 0x2717) diagnostics(a, 0);
-            else {
+            if (value != 0x2717) {
+                if (!value && a->host_failed && !a->host_fallback) {
+                    /* Pure wall chargers and Xiaomi's 6 A USB-A-to-C MiPPS
+                     * cable may reject DR_SWAP/SET_UOR while ADSP still carries
+                     * UVDM over CC. Try direct VDM once before giving up. */
+                    a->host_fallback = 1;
+                    a->host_fallbacks++;
+                    a->vdm_command = 1;
+                    a->result = 0;
+                    a->state = ChargeVdmWrite;
+                    a->due_ms = now;
+                    break;
+                }
+                diagnostics(a, 0);
+            } else {
                 uint8_t seed; a->crypto.random(&seed, 1); a->seed_index = seed % 10;
+                a->host_failed = 0;
+                a->host_fallback = 0;
                 a->vdm_command = 1; a->state = ChargeVdmWrite;
             }
         }

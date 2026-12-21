@@ -91,11 +91,16 @@ static void complete(ShengChargeAuth *a, struct firmware *f, uint64_t *time) {
         if (!bytes) {now++; continue;}
         unsigned n=answer(f,request,bytes,reply);
         if (guard==1) {
+            const uint32_t reply_property=word(reply+12);
             store(reply+12,0xa5);
             require(!sheng_charge_auth_receive(a,reply,n,now) && a->pending,"Unrelated GLINK answer consumed the authentication request");
-            store(reply+12,3);
+            store(reply+12,reply_property);
         }
-        require(sheng_charge_auth_receive(a,reply,n,now),"Authentication reply was not accepted");
+        if (!sheng_charge_auth_receive(a,reply,n,now)) {
+            fprintf(stderr,"Authentication reply rejected: guard=%u state=%u pending=%u opcode=%x property=%x bytes=%u reply_bytes=%u now=%llu due=%llu\n",
+                    guard,a->state,a->pending,a->opcode,a->property,bytes,n,(unsigned long long)now,(unsigned long long)a->due_ms);
+            exit(1);
+        }
     }
     require(guard<500 && f->gauges==3,"Fuel-gauge authentication did not complete");
     require(f->pd_verified==(uint32_t)(!f->corrupt && !f->non_xiaomi) && f->verified==f->pd_verified,
@@ -197,7 +202,8 @@ static void delayed_svid_and_throttle(void) {
     sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,6,0);
     now=0;
     complete(&a,&no_pdo2,&now);
-    require(!no_pdo2.host_role_seen && !a.adapter_verified && a.retries==5 && a.state==ChargeDone,
+    require(!no_pdo2.host_role_seen && !a.adapter_verified && a.retries==2 &&
+            a.discovery_waits==2 && a.state==ChargeDone,
             "Zero PDO2 partner unexpectedly requested host role or failed to converge");
     require(a.pdo2_reprobe_due_ms != 0 && sheng_charge_auth_wait_ms(&a, now) > 0,
             "Initial zero PDO2 did not schedule background re-probe");
@@ -220,8 +226,8 @@ static void delayed_svid_and_throttle(void) {
     }
     require(a.pdo2_reprobe_due_ms == 0 && sheng_charge_auth_wait_ms(&a, now) == 0,
             "Background PDO2 re-probes did not stop cleanly after 3 attempts");
-    // Transient PDO2==0 during PD reconnect (exceeding initial 2.5 s window) must recover on re-probe.
-    struct firmware late_pdo2={.pdo2_zeros=6, .require_host_for_svid=1};
+    // Transient PDO2==0 on fixed PD (exceeding the 3-read initial window) must recover on re-probe.
+    struct firmware late_pdo2={.pdo2_zeros=3, .require_host_for_svid=1};
     sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,6,0);
     now=0;
     for (unsigned g = 0; g < 200 && a.state != ChargeDone && a.state != ChargeFailed; ++g) {
@@ -250,13 +256,69 @@ static void delayed_svid_and_throttle(void) {
     }
     require(late_pdo2.host_role_seen && a.adapter_verified==1 && a.state==ChargeDone && a.pdo2_reprobe_due_ms == 0,
             "Delayed PD reconnect PDO2 did not recover via background re-probe");
-    // Permanent SVID==0 after host role must stop cleanly after 5 bounded retries.
+    // Permanent SVID==0 after a successful host role must stop cleanly after 8 bounded retries.
     struct firmware no_svid={.svid_zeros=100, .non_xiaomi=1};
     sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,6,0);
     now=0;
     complete(&a,&no_svid,&now);
-    require(no_svid.host_role_seen && !a.adapter_verified && a.retries==5 && a.state==ChargeDone,
-            "Permanent SVID=0 did not stop cleanly after 5 retries");
+    require(no_svid.host_role_seen && !a.adapter_verified && a.retries==8 &&
+            a.discovery_waits==8 && a.state==ChargeDone,
+            "Permanent SVID=0 did not stop cleanly after 8 retries");
+}
+static void adaptive_discovery_and_direct_vdm(void) {
+    ShengChargeAuth a;
+    const ShengChargeCrypto crypto = {random_bytes, hmac};
+    uint64_t now = 0;
+
+    /* PD_PPS gets the longer discovery window; fixed PD exits after two waits. */
+    struct firmware pps_zero = {.pdo2_zeros=100, .non_xiaomi=1};
+    sheng_charge_auth_init(&a, &crypto);
+    sheng_charge_auth_observe(&a, 1, 8, 0);
+    complete(&a, &pps_zero, &now);
+    require(!pps_zero.host_role_seen && !a.adapter_verified && a.state==ChargeDone &&
+            a.retries==8 && a.discovery_waits==8,
+            "PD_PPS did not use the 8-retry PDO2 discovery window");
+
+    /* A host-role rejection followed by SVID=0 falls through to direct UVDM once. */
+    struct firmware fixed_role = {.svid_zeros=100};
+    unsigned saw_direct_vdm = 0;
+    sheng_charge_auth_init(&a, &crypto);
+    sheng_charge_auth_observe(&a, 1, 6, 0);
+    now = 0;
+    for (unsigned g = 0; g < 600 && a.state != ChargeDone && a.state != ChargeFailed; ++g) {
+        uint8_t req[52], rep[52];
+        if (a.state == ChargeHostRole) a.host_ready = -95;
+        if (now < a.due_ms) now = a.due_ms;
+        unsigned bn = sheng_charge_auth_next(&a, now, req);
+        if (!bn) {now++; continue;}
+        uint32_t op = word(req + 8), prop = word(req + (bn == 24 ? 16 : 12));
+        if (a.state == ChargeVdmWrite && op == 0x51 && prop == 0x0d) saw_direct_vdm = 1;
+        unsigned rn = answer(&fixed_role, req, bn, rep);
+        require(sheng_charge_auth_receive(&a, rep, rn, now), "Direct-VDM fallback reply rejected");
+    }
+    require(saw_direct_vdm && a.host_fallbacks == 1 && a.adapter_verified == 1 &&
+            fixed_role.pd_verified == 1 && a.state == ChargeDone,
+            "Host-role rejection with SVID=0 did not recover through direct UVDM");
+
+    /* A late PD->PD_PPS transition gets exactly one fresh discovery attempt. */
+    struct firmware late_pps = {.pdo2_zeros=3, .non_xiaomi=1, .require_host_for_svid=1};
+    sheng_charge_auth_init(&a, &crypto);
+    sheng_charge_auth_observe(&a, 1, 6, 0);
+    now = 0;
+    complete(&a, &late_pps, &now);
+    require(!a.adapter_verified && a.state == ChargeDone && a.pdo2_reprobe_due_ms != 0,
+            "Fixed-PD first pass did not leave a PDO2 re-probe pending");
+    late_pps.non_xiaomi = 0;
+    sheng_charge_auth_observe(&a, 1, 8, now);
+    require(a.pps_reprobed == 1 && a.state == ChargeAdapterCheck && a.due_ms == now &&
+            a.pdo2_reprobe_due_ms == 0,
+            "PD->PD_PPS transition did not start an immediate one-shot re-probe");
+    complete(&a, &late_pps, &now);
+    require(a.adapter_verified == 1 && a.state == ChargeDone && a.pdo2_reprobes == 0,
+            "PD->PD_PPS re-probe did not authenticate after PDO2 appeared");
+    sheng_charge_auth_observe(&a, 1, 8, now + 1000);
+    require(a.state == ChargeDone && a.diagnostic_due == 1,
+            "PD->PD_PPS re-probe was not one-shot");
 }
 static void sharkywoa_parity(void) {
     ShengChargeAuth a;
@@ -457,6 +519,7 @@ int main(void) {
     run(&authentic); run(&mismatch); run(&standard_pps);
     reconnect();
     delayed_svid_and_throttle();
+    adaptive_discovery_and_direct_vdm();
     sharkywoa_parity();
-    puts("PASS charge authentication: Linux word order, HMAC, PPS, host-role-before-SVID, replacement sources, delayed retry, diagnostic throttle and SharkyWoA 1:1 parity");
+    puts("PASS charge authentication: Linux word order, HMAC, adaptive PPS discovery, direct-VDM fallback, replacement sources, delayed retry, diagnostic throttle and SharkyWoA 1:1 parity");
 }
