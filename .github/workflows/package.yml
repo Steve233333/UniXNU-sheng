@@ -213,11 +213,18 @@ jobs:
           PAGE_SIZE: ${{ steps.refs.outputs.effective_page }}
           RAM_TARGET: ${{ inputs.ram }}
           USES_SEED: ${{ steps.refs.outputs.uses_seed }}
+          UNIXNU_LAB_USERNAME: ${{ vars.UNIXNU_LAB_USERNAME || 'unixnu' }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
         run: |
-          # Only for the temporary CI image. No real account data or cached seed.
-          UNIXNU_LAB_PASSWORD="$(openssl rand -hex 24)"
-          echo "::add-mask::$UNIXNU_LAB_PASSWORD"
-          export UNIXNU_LAB_PASSWORD
+          # The seed account comes from repository variables/secrets, never from
+          # an existing device, account list, or cached installation.
+          if [ "$USES_SEED" = true ] && [ "$INIT_DATA" = true ] && [ -z "$UNIXNU_LAB_PASSWORD" ]; then
+            echo "::error::Set the UNIXNU_LAB_PASSWORD repository secret for a fresh Data seed"
+            exit 1
+          fi
+          if [ -n "$UNIXNU_LAB_PASSWORD" ]; then
+            echo "::add-mask::$UNIXNU_LAB_PASSWORD"
+          fi
           args=(
             --os "$OS_PROFILE"
             --page-size "$PAGE_SIZE"
