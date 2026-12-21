@@ -74,6 +74,9 @@ extern "C" {volatile int32_t native_battery_raw[10];}
 // BmSmartChg read-back low nibble; [14] limit sets | tries << 8 | port type << 16, [15] last limit result
 extern "C" {volatile int32_t native_charger_stats[16];}
 extern "C" {volatile int32_t native_charger_auth_stats[32];}
+// [0] requested mA (0 off), [1] applied override mA, [2] captured baseline mA, [3] BATT_CHG_CTRL_LIM mA,
+// [4] BATT_CHG_CTRL_LIM_MAX mA, [5] last write result, [6] successful writes, [7] tries for current value
+extern "C" {volatile int32_t native_charge_current_stats[8];}
 
 #define SHENG_BAT_DC __attribute__((section("__DATA_CONST,__const")))
 
@@ -118,6 +121,7 @@ class ShengBattery : public IOPMPowerSource {
     ShengChargeAuth auth;
     bool chargeAuthEnabled = true;
     bool cableKnown = false, usbDisconnected = false;
+    uint32_t chargeCurrentBaselineUa = 0;
     uint32_t cableGeneration = 0;
     IOTimerEventSource *authTimer = nullptr;
     uint32_t sdpLimit = 0;
@@ -243,6 +247,8 @@ class ShengBattery : public IOPMPowerSource {
         static const char kModeNav[] SHENG_BAT_DC = "nav";
         static const char kModeGlobal[] SHENG_BAT_DC = "global";
         const uint32_t userLimit = sheng_power_read_charge_limit();
+        const uint32_t userCurrentMa = sheng_power_read_charge_current_ma();
+        sheng_battmgr_set_charge_current(&bm, userCurrentMa ? userCurrentMa * 1000u : 0u);
         uint32_t limit = userLimit;
         if (userLimit == 0u) {
             ShengBatterySnapshot s;
@@ -285,7 +291,8 @@ class ShengBattery : public IOPMPowerSource {
 
     void pump() {
         if (!wasUp) return;
-        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0 || bm.suspend_in_flight >= 0) return;
+        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.charge_current_in_flight ||
+            bm.keyboard_in_flight >= 0 || bm.suspend_in_flight >= 0) return;
         uint8_t out[SHENG_CHARGE_REQUEST_BYTES];
         uint32_t n = sheng_battmgr_next(&bm, out);
         if (!n) {
@@ -544,6 +551,17 @@ class ShengBattery : public IOPMPowerSource {
         native_charger_auth_stats[13] = (int32_t)auth.diagnostic_valid;
         for (unsigned i = 0; i < ChargeDiagnosticCount; ++i)
             native_charger_auth_stats[14+i] = (auth.diagnostic_valid >> i) & 1 ? auth.diagnostic[i] : -1;
+        native_charge_current_stats[0] = (int32_t)(bm.charge_current_wanted_ua / 1000u);
+        native_charge_current_stats[1] = (int32_t)(bm.charge_current_applied_ua / 1000u);
+        native_charge_current_stats[2] = (int32_t)(bm.charge_current_initial_ua / 1000u);
+        native_charge_current_stats[3] = (bm.valid >> BmChargeControlLimit) & 1u
+                                             ? bm.value[BmChargeControlLimit] / 1000 : -1;
+        native_charge_current_stats[4] = (bm.valid >> BmChargeControlLimitMax) & 1u
+                                             ? bm.value[BmChargeControlLimitMax] / 1000 : -1;
+        native_charge_current_stats[5] = bm.charge_current_result;
+        native_charge_current_stats[6] = (int32_t)bm.charge_current_sets;
+        native_charge_current_stats[7] = bm.charge_current_tries;
+        if (bm.charge_current_initial_ua) chargeCurrentBaselineUa = bm.charge_current_initial_ua;
     }
     void handle(int result) {
         if (result == BmCycleDone) {
@@ -578,6 +596,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
                 self->lastChargeFaulted = false;
                 sheng_battmgr_init(&self->bm);
+                self->bm.charge_current_initial_ua = self->chargeCurrentBaselineUa;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
@@ -615,6 +634,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
                 self->lastChargeFaulted = false;
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
+                self->bm.charge_current_initial_ua = self->chargeCurrentBaselineUa;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
             }
@@ -780,6 +800,11 @@ extern "C" void sheng_battery_keyboard_attached(int attached) {
 
 // Nonblocking poke when kern.unixnu_charge_limit changes at runtime so the work loop evaluates immediately.
 extern "C" void sheng_battery_charge_limit_refresh(void) {
+    IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
+    if (event) event->interruptOccurred(nullptr, nullptr, 0);
+}
+
+extern "C" void sheng_battery_charge_current_refresh(void) {
     IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
     if (event) event->interruptOccurred(nullptr, nullptr, 0);
 }

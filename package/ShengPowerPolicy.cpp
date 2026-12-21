@@ -22,6 +22,7 @@ extern "C" {
 volatile uint32_t sheng_power_mode = SHENG_PM_AUTO;
 volatile uint32_t sheng_pm_settings_mask = SHENG_PM_SETTINGS_DEFAULT;
 volatile uint32_t sheng_charge_limit_pct = SHENG_CHARGE_LIMIT_OFF;
+volatile uint32_t sheng_charge_current_ma = SHENG_CHARGE_CURRENT_OFF;
 volatile uint32_t sheng_kb_backlight_level = 0u;
 volatile uint32_t sheng_led_mode = SHENG_LED_MODE_AUTO;
 volatile int32_t sheng_power_policy_stats[4];

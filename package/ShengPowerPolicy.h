@@ -48,6 +48,10 @@ SHENG_PM_ENUM {
     SHENG_CHARGE_LIMIT_MIN   = 60u,
     SHENG_CHARGE_LIMIT_MAX   = 95u,
     SHENG_CHARGE_LIMIT_HYST  = 2u,
+    // Opt-in BATT_CHG_CTRL_LIM probe in mA. 0 leaves the firmware's current limit untouched.
+    SHENG_CHARGE_CURRENT_OFF = 0u,
+    SHENG_CHARGE_CURRENT_MIN_MA = 500u,
+    SHENG_CHARGE_CURRENT_MAX_MA = 6000u,
     SHENG_KB_BACKLIGHT_MAX   = 100u,
     SHENG_LED_MODE_AUTO      = 0u,
     SHENG_LED_MODE_OFF       = 1u,
@@ -72,6 +76,7 @@ SHENG_PM_ENUM {
 extern volatile uint32_t sheng_power_mode SHENG_PM_WEAK;
 extern volatile uint32_t sheng_pm_settings_mask SHENG_PM_WEAK;
 extern volatile uint32_t sheng_charge_limit_pct SHENG_PM_WEAK;
+extern volatile uint32_t sheng_charge_current_ma SHENG_PM_WEAK;
 extern volatile uint32_t sheng_kb_backlight_level SHENG_PM_WEAK;
 extern volatile uint32_t sheng_led_mode SHENG_PM_WEAK;
 // [0] stage (1 probing, 2 registered, -1 no root domain, -2 thread fail), [1] PMSetting callbacks,
@@ -90,6 +95,7 @@ void sheng_audio_sleep_quiesce(void) __attribute__((weak_import));
 void sheng_bt_sleep_quiesce(void) __attribute__((weak_import));
 void sheng_backlight_policy_refresh(void) __attribute__((weak_import));
 void sheng_battery_charge_limit_refresh(void) __attribute__((weak_import));
+void sheng_battery_charge_current_refresh(void) __attribute__((weak_import));
 void sheng_kb_backlight_apply(uint32_t level) __attribute__((weak_import));
 void sheng_led_refresh(void) __attribute__((weak_import));
 void sheng_led_probe(void) __attribute__((weak_import));
@@ -123,6 +129,11 @@ static inline uint32_t sheng_power_effective_mode(uint32_t user_mode, bool user_
 static inline bool sheng_power_charge_limit_valid(uint32_t pct)
 {
     return pct == SHENG_CHARGE_LIMIT_OFF || (pct >= SHENG_CHARGE_LIMIT_MIN && pct <= SHENG_CHARGE_LIMIT_MAX);
+}
+
+static inline bool sheng_power_charge_current_valid(uint32_t ma)
+{
+    return ma == SHENG_CHARGE_CURRENT_OFF || (ma >= SHENG_CHARGE_CURRENT_MIN_MA && ma <= SHENG_CHARGE_CURRENT_MAX_MA);
 }
 
 static inline bool sheng_power_kb_backlight_valid(uint32_t level)
@@ -176,6 +187,11 @@ static inline bool sheng_power_bit_enabled(uint32_t bit)
 static inline uint32_t sheng_power_read_charge_limit(void)
 {
     return SHENG_PM_PRESENT(sheng_charge_limit_pct) ? __atomic_load_n(&sheng_charge_limit_pct, __ATOMIC_ACQUIRE) : SHENG_CHARGE_LIMIT_OFF;
+}
+
+static inline uint32_t sheng_power_read_charge_current_ma(void)
+{
+    return SHENG_PM_PRESENT(sheng_charge_current_ma) ? __atomic_load_n(&sheng_charge_current_ma, __ATOMIC_ACQUIRE) : SHENG_CHARGE_CURRENT_OFF;
 }
 
 static inline uint32_t sheng_power_read_kb_backlight(void)

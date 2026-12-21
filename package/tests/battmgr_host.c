@@ -19,6 +19,7 @@ static void put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v
 /* The scripted firmware: battery and USB property tables; a property marked failing answers with result 1. */
 static int32_t battery[24], usb[8], board[256];
 static uint32_t usb_set[8], usb_set_count, usb_set_result;
+static uint32_t battery_set[24], battery_set_count, battery_set_result;
 static uint32_t keyboard_set_count, keyboard_set_value, keyboard_set_result;
 static uint32_t smart_chg_set_count, smart_chg_set_value, smart_chg_set_result;
 static int smart_chg_nav_ok = 1, smart_chg_global_ok = 1;
@@ -38,6 +39,12 @@ static uint32_t answer(const uint8_t *request, uint8_t *out)
         CHECK(property < 24);
         asked_battery[property]++;
         put32(out + 16, (uint32_t)battery[property]); put32(out + 20, property == failing_battery);
+    } else if (opcode == SHENG_BATTMGR_OP_BATTERY_SET) {
+        CHECK(property < 24);
+        battery_set[property] = le32(request + 20);
+        battery_set_count++;
+        if (!battery_set_result) battery[property] = (int32_t)battery_set[property];
+        put32(out + 16, battery_set[property]); put32(out + 20, battery_set_result);
     } else if (opcode == SHENG_BATTMGR_OP_BOARD_GET) {
         CHECK(property < 256);
         put32(out + 16, (uint32_t)board[property]); put32(out + 20, !board_answers);
@@ -823,6 +830,131 @@ int main(void)
         run_cycle(&b);
         CHECK(sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0);
         board[0x07] = 0;
+        board_answers = 0;
+    }
+
+    /* Opt-in BATT_CHG_CTRL_LIM probe: only writes with a charger online and a valid maximum;
+     * clamps to firmware maximum and restores the captured baseline when disabled. */
+    {
+        board_answers = 1;
+        usb_set_count = 0;
+        usb_set_result = 0;
+        battery_set_count = 0;
+        battery_set_result = 0;
+        memset(battery_set, 0, sizeof battery_set);
+        memset(asked_battery, 0, sizeof asked_battery);
+        usb[0] = 1; usb[5] = 1600000; usb[6] = 2; usb[7] = 2; board[0x07] = 132;
+        battery[0] = 1; battery[9] = -2000000; battery[10] = 2000000; battery[11] = 6000000; battery[12] = 2000000;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_refresh(&b, 1);
+        run_cycle(&b);
+        CHECK(b.charge_current_initial_ua == 2000000u && b.charge_current_applied_ua == 0);
+        CHECK(b.value[BmChargeControlLimit] == 2000000 && b.value[BmChargeControlLimitMax] == 6000000);
+
+        sheng_battmgr_set_charge_current(&b, 3000000u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BATTERY_SET &&
+              le32(request + 12) == 0 && le32(request + 16) == SHENG_BATTMGR_BATT_CHG_CTRL_LIM &&
+              le32(request + 20) == 3000000u);
+        CHECK(sheng_battmgr_next(&b, reply) == 0);  /* one charge-current write in flight */
+        answer(request, reply);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        CHECK(b.charge_current_in_flight == 0 && b.charge_current_applied_ua == 3000000u &&
+              b.charge_current_sets == 1 && b.charge_current_result == 0 && battery_set[10] == 3000000u);
+        run_cycle(&b);
+
+        battery[11] = 4000000;
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        sheng_battmgr_set_charge_current(&b, 5000000u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BATTERY_SET &&
+              le32(request + 16) == SHENG_BATTMGR_BATT_CHG_CTRL_LIM && le32(request + 20) == 4000000u);
+        answer(request, reply);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        run_cycle(&b);
+        CHECK(b.charge_current_applied_ua == 4000000u && battery_set[10] == 4000000u);
+
+        sheng_battmgr_set_charge_current(&b, 0);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BATTERY_SET &&
+              le32(request + 20) == 2000000u);
+        answer(request, reply);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        run_cycle(&b);
+        CHECK(b.charge_current_applied_ua == 0 && battery_set[10] == 2000000u);
+
+        battery[11] = 0;
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        const uint32_t sets_before = battery_set_count;
+        sheng_battmgr_set_charge_current(&b, 3000000u);
+        run_cycle(&b);
+        CHECK(battery_set_count == sets_before && b.charge_current_applied_ua == 0);
+
+        /* A mismatched or short reply cannot complete the write; a timeout clears it and
+         * retries at most three times before the normal property cycle resumes. */
+        battery[11] = 6000000;
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        battery_set_result = 0;
+        sheng_battmgr_set_charge_current(&b, 4000000u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BATTERY_SET);
+        answer(request, reply);
+        put32(reply + 12, SHENG_BATTMGR_BATT_CHG_CTRL_LIM_MAX);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmIgnored && b.charge_current_in_flight == 4000000u);
+        CHECK(sheng_battmgr_receive(&b, reply, 12) == BmIgnored && b.charge_current_in_flight == 4000000u);
+        CHECK(sheng_battmgr_next(&b, reply) == 0);
+        const uint32_t sets_before_timeout = b.charge_current_sets;
+        sheng_battmgr_timeout(&b);
+        CHECK(b.charge_current_in_flight == 0 && b.charge_current_result == -60 && b.charge_current_sets == sets_before_timeout);
+        for (unsigned i = 0; i < 2; ++i) {
+            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BATTERY_SET);
+            sheng_battmgr_timeout(&b);
+        }
+        CHECK(b.charge_current_tries == 3 && b.charge_current_result == -60);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BATTERY_GET);
+        answer(request, reply);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        run_cycle(&b);
+
+        /* Firmware rejection is counted and bounded too, without claiming the target was applied. */
+        const uint32_t errors_before_reject = b.errors;
+        const uint32_t sets_before_reject = b.charge_current_sets;
+        battery_set_result = 1;
+        sheng_battmgr_set_charge_current(&b, 3500000u);
+        for (unsigned i = 0; i < 3; ++i) {
+            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BATTERY_SET &&
+                  le32(request + 20) == 3500000u);
+            answer(request, reply);
+            CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        }
+        CHECK(b.charge_current_result == 1 && b.charge_current_applied_ua == 0 && b.charge_current_tries == 3);
+        CHECK(b.errors == errors_before_reject + 3 && b.charge_current_sets == sets_before_reject);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BATTERY_GET);
+        answer(request, reply);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        run_cycle(&b);
+        battery_set_result = 0;
+
+        /* An unplug drops the firmware override; replugging re-applies an active opt-in target. */
+        sheng_battmgr_set_charge_current(&b, 3000000u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BATTERY_SET);
+        answer(request, reply);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        run_cycle(&b);
+        run_cycle(&b);  /* the successful write queued a readback cycle */
+        usb[0] = 0; battery[0] = 2;
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        CHECK(b.charge_current_applied_ua == 0 && b.charge_current_initial_ua == 2000000u);
+        CHECK(sheng_battmgr_next(&b, reply) == 0);
+        usb[0] = 1; battery[0] = 1;
+        const uint32_t sets_before_replug = battery_set_count;
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        run_cycle(&b);
+        CHECK(battery_set_count == sets_before_replug + 1 && battery_set[10] == 3000000u);
+        CHECK(b.charge_current_applied_ua == 3000000u);
+
+        battery_set_result = 0;
         board_answers = 0;
     }
 
