@@ -19,15 +19,12 @@ extern "C" {
 #define SHENG_BATTMGR_OP_REQUEST_NOTIFICATION 0x04u
 #define SHENG_BATTMGR_OP_NOTIFICATION 0x07u
 #define SHENG_BATTMGR_OP_BATTERY_GET 0x30u
-#define SHENG_BATTMGR_OP_BATTERY_SET 0x31u
 #define SHENG_BATTMGR_OP_USB_GET 0x32u
 #define SHENG_BATTMGR_OP_USB_SET 0x33u
 #define SHENG_BATTMGR_OP_BOARD_GET 0x50u  /* the board's own properties, same request and answer shape: fuel gauges, charger state */
 #define SHENG_BATTMGR_OP_BOARD_SET 0x51u
 #define SHENG_BATTMGR_INPUT_SUSPEND 0x2au
 #define SHENG_BATTMGR_SMART_CHG 0x70u
-#define SHENG_BATTMGR_BATT_CHG_CTRL_LIM 10u
-#define SHENG_BATTMGR_BATT_CHG_CTRL_LIM_MAX 11u
 #define SHENG_SMART_CHG_NAV_ENABLE 0x03u
 #define SHENG_SMART_CHG_NAV_DISABLE 0x02u
 #define SHENG_SMART_CHG_GLOBAL_ENABLE 0x11u
@@ -39,8 +36,6 @@ extern "C" {
 #define SHENG_BATTMGR_CHARGE_LIMIT_MAX 95u
 #define SHENG_BATTMGR_CHARGE_LIMIT_HYST 2u
 #define SHENG_BATTMGR_SUSPEND_MAX_TRIES 3u
-#define SHENG_BATTMGR_CHARGE_CURRENT_MIN_UA 500000u
-#define SHENG_BATTMGR_CHARGE_CURRENT_MAX_UA 6000000u
 #define SHENG_AC_DEBOUNCE_STEP_MS 500u
 #define SHENG_AC_DEBOUNCE_MIN_STEP_MS 450u
 #define SHENG_AC_DEBOUNCE_CONFIRMS 2u
@@ -55,7 +50,9 @@ enum {
      * authentication of both cells, input suspended, battery health and state of health */
     BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmThermalLevel, BmChargeCurrent, BmRealType, BmPowerMax, BmPdVerified,
     BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmSmartChg, BmHealth, BmSoh,
-    BmChargeControlLimit, BmChargeControlLimitMax, BmFields
+    /* Board GETs for an online HVDCP 3 Class B source only. No PD negotiation. */
+    BmBaseFields, BmHvMatch = BmBaseFields, BmHvFast, BmHvQuick, BmHvPump1Ok, BmHvPump2Ok,
+    BmHvPump1Bus, BmHvPump2Bus, BmHvBusMv, BmHvBatteryMv, BmFields
 };
 
 typedef struct {
@@ -72,6 +69,7 @@ typedef struct {
     uint32_t sdp_limit_ua;
     int32_t limit_port;
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
+    uint8_t skip_icl_once;  /* discard decisions spanning a UCSI cable edge */
     int32_t limit_result;
     int8_t keyboard_wanted, keyboard_acked, keyboard_in_flight; /* -1 unknown/none, 0 detached, 1 attached */
     uint8_t keyboard_tries;
@@ -89,15 +87,6 @@ typedef struct {
     uint32_t suspend_in_flight_val;
     uint32_t suspend_sets;
     int32_t suspend_result;
-    /* Opt-in BATT_CHG_CTRL_LIM probe. wanted/applied are uA; applied stays nonzero while
-     * an override is active, so setting wanted back to 0 restores the captured baseline. */
-    uint32_t charge_current_wanted_ua;
-    uint32_t charge_current_initial_ua;
-    uint32_t charge_current_applied_ua;
-    uint32_t charge_current_in_flight;
-    uint32_t charge_current_sets;
-    uint8_t charge_current_tries;
-    int32_t charge_current_result;
 } ShengBattmgr;
 
 /* What a power source shows. Temperatures are hundredths of a degree Celsius, as the firmware reports them. The charge comes from the
@@ -134,13 +123,11 @@ enum {BmAcDebounceStable = 0, BmAcDebouncePending = 1};
 enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4};
 
 void sheng_battmgr_init(ShengBattmgr *b);
+void sheng_battmgr_cable_changed(ShengBattmgr *b);
 /* Queue the latest cover state. Calls are serialized by the battery work loop. */
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
 /* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct);
-/* Opt-in battery constant-current probe: 0 disables/restores, otherwise clamped to 0.5..6 A.
- * A write is only sent while a charger is online and BATT_CHG_CTRL_LIM_MAX is readable. */
-void sheng_battmgr_set_charge_current(ShengBattmgr *b, uint32_t current_ua);
 /* The notification enable request (sent once the channel is up). */
 uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES]);
 /* Starts a refresh cycle (no effect while one runs: it is remembered and runs after). slow: also the fields that hardly change. */

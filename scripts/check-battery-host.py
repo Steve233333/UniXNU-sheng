@@ -19,12 +19,6 @@ REQUIRED_BATTERY_TOKENS = (
     'sheng_power_policy_set_ac',
     'sheng_battery_ac_connected',
     'sheng_power_read_charge_limit',
-    'sheng_power_read_charge_current_ma',
-    'sheng_battmgr_set_charge_current',
-    'native_charge_current_stats',
-    'sheng_battery_charge_current_refresh',
-    'bm.charge_current_in_flight',
-    'self->chargeCurrentBaselineUa',
     'bm.suspend_in_flight >= 0',
     'setAtWarnLevel(',
     'setAdapterInfo(',
@@ -58,8 +52,6 @@ if 'put32(out + 16, SHENG_BATTMGR_INPUT_SUSPEND)' in battmgr_src or 'prop == SHE
     raise SystemExit('FAIL battmgr contract: 0x2a (SHENG_BATTMGR_INPUT_SUSPEND) must be read-only, never written')
 if 'put32(out + 16, SHENG_BATTMGR_SMART_CHG)' not in battmgr_src:
     raise SystemExit('FAIL battmgr contract: missing OP_BOARD_SET write to SHENG_BATTMGR_SMART_CHG (0x70)')
-if 'b->in_flight || b->limit_in_flight || b->charge_current_in_flight' not in battmgr_src:
-    raise SystemExit('FAIL battmgr contract: the charge-current write must keep the one-request queue exclusive')
 
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'battmgr-host'

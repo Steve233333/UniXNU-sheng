@@ -345,10 +345,10 @@ extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
-extern volatile int32_t native_charge_current_stats[8] __attribute__((weak_import));
+extern volatile int32_t native_hvdcp_stats[15] __attribute__((weak_import));
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char text[1024];
+  char text[1536];
   size_t at = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
@@ -376,6 +376,14 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
                      c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
+  if (&native_hvdcp_stats && native_hvdcp_stats[0]) {
+    static const char f_hv[] BDE_DC =
+      "hvdcp: cells=%d/%d match=%d fast=%d quick=%d pumps=%d/%d bus_current=%d/%d bus_voltage=%d battery_voltage=%d icl_sets_total=%d icl_tries=%d cycle=%d\n";
+    const volatile int32_t *h = native_hvdcp_stats;
+    int n = snprintf(text + at, sizeof text - at, f_hv,
+                     h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
   if (&native_charger_auth_stats) {
     static const char f_auth[] BDE_DC =
       "charger-auth: state=%d attach=%d result=%d last=%d gauges=%x adapter=%d pending=%x read=%d write=%d errors=%d timeout=%d retry=%d host=%d valid=%x\n";
@@ -394,20 +402,12 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
                  a[22], a[23], a[24], a[25], a[26], a[27]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
-  if (&native_charge_current_stats) {
-    static const char f_cur[] BDE_DC =
-      "charge-current: wanted=%d applied=%d initial=%d ctrl=%d max=%d result=%d sets=%d tries=%d\n";
-    const volatile int32_t *c = native_charge_current_stats;
-    int n = snprintf(text + at, sizeof text - at, f_cur,
-                     c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
-    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
-  }
 #pragma clang diagnostic pop
   if (!at) return ENOTSUP;
   text[at] = 0;
   return SYSCTL_OUT(req, text, at + 1);
 }
-static const char d_chg_diag[] BDE_DC = "Read-only battery, charger and MiPPS auth telemetry";
+static const char d_chg_diag[] BDE_DC = "Read-only battery, charger, HVDCP and MiPPS telemetry";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_charger_diag, "A",
             d_chg_diag);
 
@@ -792,24 +792,6 @@ static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
 static const char d_charge_limit[] BDE_DC = "Opt-in battery charge limit percent (0=off, 60..95)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_charge_limit, "I",
             d_charge_limit);
-
-static int unixnu_charge_current SYSCTL_HANDLER_ARGS {
-#pragma unused(oidp, arg1, arg2)
-  if (!&sheng_charge_current_ma) return ENOTSUP;
-  const int auth = unixnu_require_root(req);
-  if (auth) return auth;
-  int value = (int)__atomic_load_n(&sheng_charge_current_ma, __ATOMIC_ACQUIRE);
-  const int error = sysctl_handle_int(oidp, &value, 0, req);
-  if (error || !req->newptr) return error;
-  if (value < 0 || !sheng_power_charge_current_valid((uint32_t)value)) return EINVAL;
-  __atomic_store_n(&sheng_charge_current_ma, (uint32_t)value, __ATOMIC_RELEASE);
-  if (sheng_battery_charge_current_refresh) sheng_battery_charge_current_refresh();
-  return 0;
-}
-static const char d_charge_current[] BDE_DC =
-    "Opt-in BATT_CHG_CTRL_LIM probe in mA (0=off, 500..6000); 0 restores the captured baseline";
-SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_current, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-            unixnu_charge_current, "I", d_charge_current);
 
 static int unixnu_kb_backlight SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
