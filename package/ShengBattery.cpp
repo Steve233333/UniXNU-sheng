@@ -32,6 +32,7 @@ extern "C" {
 #include "ShengAdsp.h"
 #include "ShengBattmgr.h"
 #include "ShengChargeAuth.h"
+#include "ShengChargePolicy.h"
 #include "ShengPowerPolicy.h"
 #include "ThermalProbe.h"
 #include "ThermalPolicy.h"
@@ -125,8 +126,9 @@ class ShengBattery : public IOPMPowerSource {
     uint8_t ucsiOut[kMessage];
     // Diagnosis (boot argument ucsi-delay, seconds): the first UCSI command (PPM_RESET) waits this long after the channel came up, so the
     // charger rows before it show what the port was doing without the reset.
-    uint32_t ucsiDelayMs = 0;
     bool ucsiPending = false;
+    ShengChargeUcsiPlan ucsiPlan = {};
+    uint64_t channelUpMs = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     int rootAcSent = -1;    // the AC state last sent to IOPMrootDomain, -1 until first known reading
     IONotifier *sleepNotifier = nullptr;
@@ -152,9 +154,13 @@ class ShengBattery : public IOPMPowerSource {
         if (!qcom_ucsi_connection || !qcom_ucsi_connection(&generation, &status)) return false;
         const uint64_t now = chargeNowMs();
         if (!cableKnown || generation != cableGeneration) {
+            const int shouldReconnect = sheng_charge_ucsi_should_reconnect(
+                cableKnown ? 1 : 0, cableGeneration, generation, status, auth.online);
             cableKnown = true; cableGeneration = generation; usbDisconnected = false;
-            sheng_charge_auth_reconnect(&auth, now);
-            authTimer->cancelTimeout();
+            if (shouldReconnect) {
+                sheng_charge_auth_reconnect(&auth, now);
+                authTimer->cancelTimeout();
+            }
             sheng_battmgr_refresh(&bm, 1);
         }
         const int connected = ((status >> 19) & 1) && !usbDisconnected;
@@ -170,6 +176,18 @@ class ShengBattery : public IOPMPowerSource {
     void ucsiSend(uint32_t n) {
         if (n) sheng_adsp_send(channel, ucsiOut, n);
         if (qcom_ucsi_polling && qcom_ucsi_polling()) ucsiTimer->setTimeoutMS(20);
+    }
+    void maybeStartUcsi(bool firstCycleDone) {
+        if (!wasUp || !ucsiPending || !qcom_ucsi_start) return;
+        const uint32_t remaining = sheng_charge_ucsi_remaining_ms(
+            &ucsiPlan, firstCycleDone ? 1 : 0, channelUpMs, chargeNowMs());
+        if (remaining == 0) {
+            ucsiPending = false;
+            ucsiTimer->cancelTimeout();
+            ucsiSend(qcom_ucsi_start(ucsiOut));
+        } else {
+            ucsiTimer->setTimeoutMS(remaining);
+        }
     }
     static void ucsiTick(OSObject *owner, IOTimerEventSource *) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
@@ -529,6 +547,7 @@ class ShengBattery : public IOPMPowerSource {
     void handle(int result) {
         if (result == BmCycleDone) {
             publish();
+            maybeStartUcsi(true);
             if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {
                 int type = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;
                 if (!type && (bm.valid >> BmUsbType) & 1) type = bm.value[BmUsbType];
@@ -550,6 +569,8 @@ class ShengBattery : public IOPMPowerSource {
             if (__atomic_exchange_n(&self->channelLost, 0u, __ATOMIC_ACQ_REL)) {
                 self->request->cancelTimeout();
                 self->authTimer->cancelTimeout();
+                self->ucsiTimer->cancelTimeout();
+                self->ucsiPending = false;
                 if (self->acDebounceTimer) self->acDebounceTimer->cancelTimeout();
                 self->acDebounceArmed = false;
                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
@@ -573,7 +594,8 @@ class ShengBattery : public IOPMPowerSource {
                 native_battery_stats[0] = self->published ? 4 : 3;
                 uint8_t enable[SHENG_BATTMGR_ENABLE_BYTES];
                 sheng_adsp_send(self->channel, enable, sheng_battmgr_enable_request(enable));
-                if (qcom_ucsi_start && self->ucsiDelayMs) {self->ucsiPending = true; self->ucsiTimer->setTimeoutMS(self->ucsiDelayMs);}
+                self->channelUpMs = chargeNowMs();
+                if (qcom_ucsi_start && self->ucsiPlan.timer_ms) {self->ucsiPending = true; self->ucsiTimer->setTimeoutMS(self->ucsiPlan.timer_ms);}
                 else if (qcom_ucsi_start) self->ucsiSend(qcom_ucsi_start(self->ucsiOut));
                 if (sheng_dp_altmode_start) {
                     const uint32_t n = sheng_dp_altmode_start(self->ucsiOut);
@@ -585,6 +607,7 @@ class ShengBattery : public IOPMPowerSource {
             }
             if (!up && before) {
                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
+                self->ucsiTimer->cancelTimeout(); self->ucsiPending = false;
                 if (self->acDebounceTimer) self->acDebounceTimer->cancelTimeout();
                 self->acDebounceArmed = false;
                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
@@ -699,7 +722,8 @@ public:
         if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
         sdpLimit = bm.sdp_limit_ua;
         uint32_t delay = 0;
-        if (PE_parse_boot_argn("ucsi-delay", &delay, sizeof delay)) ucsiDelayMs = delay > 600 ? 600000u : delay * 1000u;
+        const bool explicitDelay = PE_parse_boot_argn("ucsi-delay", &delay, sizeof delay);
+        sheng_charge_ucsi_plan_init(&ucsiPlan, explicitDelay ? 1 : 0, delay);
         loop = IOWorkLoop::workLoop();
         ringLock = IOSimpleLockAlloc();
         inbox = IOInterruptEventSource::interruptEventSource(this, &ShengBattery::inboxAction);
