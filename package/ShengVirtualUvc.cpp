@@ -21,11 +21,18 @@
 #include <string.h>
 #include "OriginalUsbUvcABI.h"
 #include "ShengUvcProto.h"
+#include "ShengCameraStream.h"
 #include "QcomCameraDarwin.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 
+// Per camera: starts, start errors, new frames, unchanged sequence, grab errors,
+// invalid fills, restarts and short/failed USB writes. No pixel data is exported.
+extern "C" { uint32_t sheng_camera_stream_stats[2][8]; }
 namespace {
+inline void camStat(uint32_t idx, unsigned field) {
+    if (idx < 2u) __atomic_fetch_add(&sheng_camera_stream_stats[idx][field], 1u, __ATOMIC_RELAXED);
+}
 
 using sheng_uvc::kCamRear;
 using sheng_uvc::kCamFront;
@@ -38,7 +45,6 @@ using sheng_uvc::UsbSetupPacket;
 using sheng_uvc::UvcProbeCommit;
 
 constexpr uint32_t kUsbSpeedHigh = 2u; // High-Speed (480 Mbps)
-constexpr uint64_t kRetryBackoffNs = 500000000ULL; // 500 ms retry throttle on HW start failure
 constexpr uint32_t kIdleCloseMs = 500u;            // 500 ms idle Bulk-IN closes sensor HW
 constexpr uint32_t kFrameWaitMs = 100u;
 constexpr uint32_t kWakePollMs  = 500u;
@@ -207,6 +213,7 @@ public:
                 thread_deallocate(thr);
             } else {
                 ctrlThreadRunning = false;
+                return false;
             }
         }
         if (!portsCreatedFlag) {
@@ -344,7 +351,8 @@ public:
         if (dev) {
             uint32_t portNum = routeOrPort;
             if (portNum > kCamCount) portNum = (routeOrPort >> 20) & 0xfu;
-            const uint32_t camIdx = (portNum >= 1u && portNum <= kCamCount) ? portCamMap[portNum] : portCamMap[1];
+            const uint32_t camIdx = (portNum >= 1u && portNum <= numPorts) ? portCamMap[portNum] :
+                                    numPorts == 1 ? portCamMap[1] : kCamCount;
             if (camIdx < kCamCount) devByCam[camIdx] = dev;
             gUvcStats.devicesCreated++;
         }
@@ -373,7 +381,7 @@ public:
         return kIOReturnSuccess;
     }
 
-    uint32_t camForDevice(IOService *dev) const {
+    uint32_t camForDevice(IOService *dev, bool streaming) const {
         if (dev) {
             for (uint32_t i = 0; i < kCamCount; ++i) {
                 if (ports[i] && (ports[i]->createdDev == dev || dev->getProvider() == ports[i]))
@@ -381,10 +389,14 @@ public:
             }
             for (uint32_t i = 0; i < kCamCount; ++i)
                 if (devByCam[i] == dev) return i;
-            const uint16_t addr = uvc_dev_get_address(dev);
-            if (addr >= 1 && addr <= kCamCount) return portCamMap[addr];
+            // Addresses can change on re-enumeration. A control transfer can
+            // precede association. Never guess the camera for a pixel transfer.
+            if (!streaming) {
+                const uint16_t addr = uvc_dev_get_address(dev);
+                if (addr >= 1 && addr <= numPorts) return portCamMap[addr];
+            }
         }
-        return portCamMap[1];
+        return streaming ? kCamCount : portCamMap[1];
     }
 
     IOReturn handleControl(void *req, uint32_t camIdx, const UsbSetupPacket *s) {
@@ -527,18 +539,20 @@ public:
     IOReturn HC_IO_GATED(void *req) override {
         if (!req) return kIOReturnBadArgument;
         IOService *dev = uvc_req_get_device(req);
-        const uint32_t camIdx = camForDevice(dev);
         void *pipe = uvc_req_get_pipe(req);
         const auto *ep = pipe ? static_cast<const uint8_t *>(uvc_pipe_get_ep_desc(pipe, 0)) : nullptr;
         const uint8_t epAddr = ep ? ep[2] : 0u;
         const uint8_t epAttr = ep ? (ep[3] & 0x03u) : 0u;
+        const uint32_t camIdx = camForDevice(dev, epAddr == 0x81u);
 
         if (!ep || (epAddr & 0x0fu) == 0u || epAttr == 0u) {
             const auto *setup = static_cast<const UsbSetupPacket *>(uvc_req_get_setup(req));
-            if (setup) return handleControl(req, camIdx, setup);
+            if (setup && camIdx < kCamCount) return handleControl(req, camIdx, setup);
+            return kIOReturnBadArgument;
         }
 
         const bool isBulk = (epAddr == 0x81u);
+        if (isBulk && (camIdx >= kCamCount || !camIsProbed(camIdx))) return kIOReturnNotResponding;
 
         IOLockLock(qLock);
         if (qCount >= kMaxQueue) {
@@ -562,15 +576,35 @@ public:
 
         if (needStartThread) {
             thread_t thr = nullptr;
+            retain();
             if (kernel_thread_start(bulkStreamerEntry, this, &thr) == KERN_SUCCESS) {
                 thread_deallocate(thr);
             } else {
-                IOLockLock(qLock);
-                streamerRunning = false;
-                IOLockUnlock(qLock);
+                failBulkQueue();
+                release();
             }
         }
         return kIOReturnSuccess;
+    }
+
+    // Remove only requests that depended on the failed worker. Complete
+    // outside the queue lock so a synchronous retry can start a new worker.
+    void failBulkQueue() {
+        void *failed[kMaxQueue];
+        size_t n = 0, dst = 0;
+        IOLockLock(qLock);
+        for (size_t i = 0; i < qCount; ++i) {
+            if (queue[i].isBulk) failed[n++] = queue[i].req;
+            else queue[dst++] = queue[i];
+        }
+        qCount = dst;
+        streamerRunning = false;
+        IOLockUnlock(qLock);
+        for (size_t i = 0; i < n; ++i) {
+            uvc_req_set_status(failed[i], kIOReturnNoMemory);
+            uvc_req_set_bytes_transferred(failed[i], 0);
+            completeReqOnWorkLoop(failed[i]);
+        }
     }
 
     void abortPipeReqs(void *pipe, IOReturn status) {
@@ -668,22 +702,24 @@ public:
     }
 
     static void bulkStreamerEntry(void *arg, wait_result_t) {
-        static_cast<ShengVirtualUvcController *>(arg)->bulkStreamerLoop();
+        auto *self = static_cast<ShengVirtualUvcController *>(arg);
+        self->bulkStreamerLoop();
+        self->release();
         thread_terminate(current_thread());
     }
 
     void bulkStreamerLoop() {
         if (!yuy2Buf) yuy2Buf = static_cast<uint8_t *>(IOMallocData(kFrameBytes));
         if (!yuy2Buf) {
-            IOLockLock(qLock);
-            streamerRunning = false;
-            IOLockUnlock(qLock);
+            failBulkQueue();
             return;
         }
 
         uint32_t openCam = UINT32_MAX;
-        uint32_t failedCam = UINT32_MAX;
-        uint64_t lastRetryNs = 0;
+        uint32_t payloadCam = UINT32_MAX;
+        void *payloadPipe = nullptr;
+        sheng_uvc::StreamHealth health[kCamCount]{};
+        bool invalidFrame = false;
         uint32_t frameOff = kFrameBytes;
         uint32_t lastSeq = 0;
         uint8_t  fid = 0;
@@ -691,38 +727,77 @@ public:
 
         while (!streamerStop) {
             QueuedReq qr{};
-            if (!waitPopBulkReq(qr)) break;
-
-            if (openCam != qr.camIdx) {
-                const uint64_t nowNs = nowNanoseconds();
-                if (failedCam != qr.camIdx || (nowNs - lastRetryNs) >= kRetryBackoffNs) {
-                    if (openCam < kCamCount) {
-                        qcom_camera_stop(openCam);
-                        gUvcStats.streamCloses++;
-                    }
-                    if (qcom_camera_start(qr.camIdx) == 0) {
-                        openCam = qr.camIdx;
-                        failedCam = UINT32_MAX;
-                        gUvcStats.streamOpens++;
-                    } else {
-                        openCam = UINT32_MAX;
-                        failedCam = qr.camIdx;
-                        lastRetryNs = nowNs;
-                    }
-                    frameOff = kFrameBytes;
-                    lastSeq = 0;
+            if (!waitPopBulkReq(qr)) {
+                if (openCam < kCamCount) {
+                    qcom_camera_stop(openCam);
+                    health[openCam].closed();
+                    openCam = UINT32_MAX;
+                    gUvcStats.streamCloses++;
                 }
+                payloadCam = UINT32_MAX;
+                // Closing sensor hardware can take time. Recheck the queue
+                // while holding the same lock that decides to start a worker.
+                IOLockLock(qLock);
+                bool again = false;
+                for (size_t i = 0; i < qCount; ++i) again |= queue[i].isBulk;
+                if (!again || streamerStop) {
+                    streamerRunning = false;
+                    IOLockUnlock(qLock);
+                    return;
+                }
+                IOLockUnlock(qLock);
+                continue;
             }
 
-            if (frameOff >= kFrameBytes) {
-                bool gotReal = false;
+            const uint32_t idx = qr.camIdx;
+            auto &h = health[idx];
+            if (payloadCam != idx || payloadPipe != qr.pipe) {
                 if (openCam < kCamCount) {
-                    gotReal = (qcom_camera_grab_yuy2(openCam, yuy2Buf, kFrameWidth, kFrameHeight,
-                                                     &lastSeq, kFrameWaitMs) >= 0);
+                    qcom_camera_stop(openCam);
+                    health[openCam].closed();
+                    gUvcStats.streamCloses++;
                 }
-                if (!gotReal) {
+                openCam = UINT32_MAX;
+                payloadCam = idx;
+                payloadPipe = qr.pipe;
+                frameOff = kFrameBytes;
+                lastSeq = 0;
+                h.closed();
+            }
+            if (frameOff >= kFrameBytes) {
+                const uint64_t nowNs = nowNanoseconds();
+                if (openCam != idx && h.mayOpen(nowNs)) {
+                    if (qcom_camera_start(idx) == 0) {
+                        openCam = idx;
+                        ++gUvcStats.streamOpens;
+                        camStat(idx, 0);
+                        // Seed the sequence on every open. It survives stop/start
+                        // in the Darwin bridge and is not proof of a new frame.
+                        lastSeq = 0;
+                        (void)qcom_camera_grab_yuy2(idx, yuy2Buf, kFrameWidth, kFrameHeight, &lastSeq, 0);
+                    } else {
+                        camStat(idx, 1);
+                        h.failed(nowNs);
+                    }
+                }
+                invalidFrame = true;
+                if (openCam == idx) {
+                    const int rc = qcom_camera_grab_yuy2(idx, yuy2Buf, kFrameWidth, kFrameHeight,
+                                                        &lastSeq, kFrameWaitMs);
+                    camStat(idx, rc > 0 ? 2u : rc == 0 ? 3u : 4u);
+                    invalidFrame = !h.accept(rc);
+                    if (h.stalled()) {
+                        qcom_camera_stop(idx);
+                        ++gUvcStats.streamCloses;
+                        openCam = UINT32_MAX;
+                        h.failed(nowNanoseconds());
+                        camStat(idx, 6);
+                    }
+                }
+                if (invalidFrame) {
                     fillNeutralBlackYuy2(yuy2Buf, kFrameBytes);
-                    IOSleep(33u); // pace fallback at ~30 fps
+                    camStat(idx, 5);
+                    IOSleep(33u);
                 }
                 frameOff = 0;
                 fid ^= 1u;
@@ -738,16 +813,20 @@ public:
             const uint16_t sof = static_cast<uint16_t>((nowMicroframes() >> 3) & 0x7ffu);
             sheng_uvc::buildPayloadHeader(hdr, fid, isEof, framePts, sof);
 
+            if (invalidFrame) hdr[1] |= 0x40u; // UVC ERR; never advertise filler as a valid image.
             uint32_t xfer = 0;
-            if (buf && reqLen >= kHeaderBytes) {
-                buf->writeBytes(0, hdr, kHeaderBytes);
-                if (payload > 0) buf->writeBytes(kHeaderBytes, yuy2Buf + frameOff, payload);
+            if (buf && payload && reqLen > kHeaderBytes &&
+                buf->writeBytes(0, hdr, kHeaderBytes) == kHeaderBytes &&
+                buf->writeBytes(kHeaderBytes, yuy2Buf + frameOff, payload) == payload) {
                 xfer = kHeaderBytes + payload;
+                frameOff += payload;
+                if (isEof && !invalidFrame) gUvcStats.bulkFramesSent++;
+            } else {
+                frameOff = kFrameBytes;
+                camStat(idx, 7);
             }
-            frameOff += payload;
-            if (isEof) gUvcStats.bulkFramesSent++;
 
-            uvc_req_set_status(qr.req, kIOReturnSuccess);
+            uvc_req_set_status(qr.req, xfer ? kIOReturnSuccess : kIOReturnNotResponding);
             uvc_req_set_bytes_transferred(qr.req, xfer);
             uvc_req_set_timestamp(qr.req, mach_absolute_time());
             completeReqOnWorkLoop(qr.req);
@@ -907,6 +986,8 @@ extern "C" void sheng_uvc_start(void)
     }
     gUvcStats.stage = 11;
 }
+
+extern "C" uint32_t sheng_uvc_stage(void) { return gUvcStats.stage; }
 
 extern "C" size_t sheng_uvc_report(char *dst, size_t cap)
 {

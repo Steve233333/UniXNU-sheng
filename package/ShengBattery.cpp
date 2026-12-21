@@ -31,6 +31,7 @@
 extern "C" {
 #include "ShengAdsp.h"
 #include "ShengBattmgr.h"
+#include "ShengChargeFlow.h"
 #include "ShengChargeAuth.h"
 #include "ShengChargePolicy.h"
 #include "ShengPowerPolicy.h"
@@ -75,6 +76,7 @@ extern "C" {volatile int32_t native_battery_raw[10];}
 extern "C" {volatile int32_t native_charger_stats[16];}
 extern "C" {volatile int32_t native_charger_auth_stats[32];}
 extern "C" {volatile int32_t native_hvdcp_stats[15];}
+extern "C" {int32_t sheng_charge_flow[5];}
 
 #define SHENG_BAT_DC __attribute__((section("__DATA_CONST,__const")))
 
@@ -110,6 +112,7 @@ class ShengBattery : public IOPMPowerSource {
     int lastExternal = -1;  // the external power last published, -1 before a first reading
     uint32_t refreshes = 0;
     ShengBattmgr bm;
+    ShengChargeFlow flow{};
     ShengAcDebounce acDebounce;
     IOTimerEventSource *acDebounceTimer = nullptr;
     bool acDebounceArmed = false;
@@ -155,7 +158,10 @@ class ShengBattery : public IOPMPowerSource {
         if (!qcom_ucsi_connection || !qcom_ucsi_connection(&generation, &status)) return false;
         const uint64_t now = chargeNowMs();
         if (!cableKnown || generation != cableGeneration) {
-            if (cableKnown) sheng_battmgr_cable_changed(&bm);
+            if (cableKnown) {
+                sheng_battmgr_cable_changed(&bm);
+                flow.reset();
+            }
             const int shouldReconnect = sheng_charge_ucsi_should_reconnect(
                 cableKnown ? 1 : 0, cableGeneration, generation, status, auth.online);
             cableKnown = true; cableGeneration = generation; usbDisconnected = false;
@@ -327,6 +333,28 @@ class ShengBattery : public IOPMPowerSource {
         OSString *str = OSString::withCString(value);
         if (symbol && str) setPSProperty(symbol, str);
         OSSafeReleaseNULL(str); OSSafeReleaseNULL(symbol);
+    }
+    void recordFlow() {
+        const auto valid = [this](unsigned field) {return ((bm.valid >> field) & 1u) != 0;};
+        const bool online = valid(BmUsbOnline) && bm.value[BmUsbOnline] == 1;
+        const bool usb = online && valid(BmUsbVoltage) && valid(BmUsbCurrent) &&
+                         bm.value[BmUsbVoltage] > 0 && bm.value[BmUsbCurrent] >= 0;
+        const int mw = usb ? ShengChargeFlow::inputMw(bm.value[BmUsbVoltage] / 1000, bm.value[BmUsbCurrent] / 1000) : -1;
+        const bool pair = online && valid(BmGauge1Remaining) && valid(BmGauge2Remaining) &&
+                          valid(BmGauge1Full) && valid(BmGauge2Full) &&
+                          bm.value[BmGauge1Full] > 100000 && bm.value[BmGauge2Full] > 100000 &&
+                          bm.value[BmGauge1Remaining] >= 0 && bm.value[BmGauge2Remaining] >= 0;
+        const int mah = pair ? (int)(((int64_t)bm.value[BmGauge1Remaining] + bm.value[BmGauge2Remaining]) / 1000) : 0;
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+        flow.update(ns / 1000000ull, pair, mah);
+        // One writer, sysctl readers discard an observation if publication overlaps.
+        __atomic_fetch_add(&sheng_charge_flow[0], 1, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&sheng_charge_flow[1], mw, __ATOMIC_RELAXED);
+        __atomic_store_n(&sheng_charge_flow[2], flow.elapsed, __ATOMIC_RELAXED);
+        __atomic_store_n(&sheng_charge_flow[3], flow.deltaMah, __ATOMIC_RELAXED);
+        __atomic_store_n(&sheng_charge_flow[4], flow.samples, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&sheng_charge_flow[0], 1, __ATOMIC_RELEASE);
     }
     void recordRaw() {
         static const int fields[8] = {BmCapacity, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmTemperature, BmCurrent, -1};
@@ -505,6 +533,7 @@ class ShengBattery : public IOPMPowerSource {
         native_battery_stats[10] = (bm.valid >> BmUsbType) & 1u ? bm.value[BmUsbType] : -1;
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
         recordRaw();
+        recordFlow();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         // Synchronize IOPMrootDomain::acAdaptorConnected on the very first known reading (even when booting on battery!)
         // and on every confirmed AC edge; otherwise XNU leaves acAdaptorConnected stuck true from boot.

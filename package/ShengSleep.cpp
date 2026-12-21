@@ -45,7 +45,8 @@ static_assert(sizeof(armcpu_sleep_board) == 56, "armcpu_sleep_board differs from
 static_assert(sizeof(armcpu_sleep_stats) == 48, "armcpu_sleep_stats differs from ArmCpuSleep.h");
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *) __attribute__((weak_import));
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((weak_import));
-extern "C" int sheng_buttons_sleep_check(void) __attribute__((weak_import));   // ButtonProbe.cpp
+extern "C" int sheng_buttons_sleep_check(void) __attribute__((weak_import));
+extern "C" int sheng_buttons_resume_latched(void) __attribute__((weak_import));
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import));   // WifiAwdl.cpp
 extern "C" void sheng_wifi_sleep_radio(int sleeping) __attribute__((weak_import));          // WifiNet.cpp
 extern "C" void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));   // ShengDisplayStandby.cpp
@@ -118,6 +119,10 @@ int shouldWake(uint32_t intid) {
 }
 
 void restore() {
+    // ArmCpu deep resume supplies a single GIC candidate. A simultaneous
+    // lid summary must not hide a latched PON wake or leak a second HID tap.
+    if (gSource != ShengWakePower && sheng_buttons_resume_latched && sheng_buttons_resume_latched())
+        gSource = ShengWakePower;
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
         if (sheng_sleep_pin_usable(i) && gAsleep[i] != gSaved[i]) *reg(i, kIntrCfg) = gSaved[i];
     }
@@ -133,6 +138,13 @@ void tick() {
 }
 
 const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeSpis, sizeof kWakeSpis / sizeof kWakeSpis[0], tick, 10};
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// ArmCpu intersects the selected sources with the actual GIC enables. Its
+// empty-mask path returns before suspend unless a timed wake was requested.
+const armcpu_sleep_board gButtonBoard = {prepare, shouldWake, restore, kWakeSpis + 1, 1, tick, 10};
+const armcpu_sleep_board gLidBoard = {prepare, shouldWake, restore, kWakeSpis, 1, tick, 10};
+const armcpu_sleep_board gNoBoardWake = {prepare, shouldWake, restore, kWakeSpis, 0, tick, 10};
+#endif
 
 // ArmCpu's deep wait (platform-sleep-psci): the tick above is the watchdog ping, so the watchdog goes off for the sleep instead.
 int tickSuspend() {return boot_reset_watchdog_sleep_suspend ? boot_reset_watchdog_sleep_suspend() : -1;}
@@ -153,6 +165,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     IOPMrootDomain *root = IOService::getPMRootDomain();
     switch (message) {
     case kIOMessageSystemWillSleep: {
+        gSource = ShengWakeNone;
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
         if (sheng_audio_sleep_quiesce) sheng_audio_sleep_quiesce();
         if (sheng_bt_sleep_quiesce) sheng_bt_sleep_quiesce();
@@ -164,12 +177,18 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_display_standby_sleep_quiesce) sheng_display_standby_sleep_quiesce();
         gLidClosedAtSleep = lidClosed();
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
+        const unsigned paths = sheng_sleep_paths(powerArmed(), lidArmed(), wakeOnLid, gLidClosedAtSleep);
+        const armcpu_sleep_board *selected = paths == 3 ? &gBoard : paths == 1 ? &gButtonBoard :
+                                             paths == 2 ? &gLidBoard : &gNoBoardWake;
+        (void)armcpu_sleep_register(selected);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
         IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s\n", gLidClosedAtSleep ? "closed" : "open",
-              (lidArmed() && wakeOnLid) ? "yes" : "NO", powerArmed() ? "yes" : "NO");
+              (paths & 2u) ? "yes" : "NO", (paths & 1u) ? "yes" : "NO");
         break;
     }
     case kIOMessageSystemWillNotSleep:
+        (void)armcpu_sleep_register(&gBoard);
+        gSource = ShengWakeNone;
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
@@ -179,6 +198,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (root && gSource != ShengWakeNone) root->claimSystemWakeEvent(root, kWakeEventSource, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
         break;
     case kIOMessageSystemHasPoweredOn: {
+        (void)armcpu_sleep_register(&gBoard);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
@@ -190,6 +210,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
               "%u, phase %u\n", sheng_sleep_woke_by(st.last_reason, gSource), st.last_intid, counterMs(st.asleep_ticks), st.entries,
               st.spurious, st.masked, st.ticks, st.unarmed, st.cpu_off_failures, st.phase);
         if (root && gSource != ShengWakeNone) root->requestUserActive(root, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
+        gSource = ShengWakeNone;
         break;
     }
     default:

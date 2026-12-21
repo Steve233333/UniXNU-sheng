@@ -1,0 +1,56 @@
+# 小米平板 6S Pro（sheng）驱动修复测试分支
+
+面向 8 GB 机型的 macOS 27.3、4 KiB 页配置。基于 [4f681ee](https://github.com/Steve233333/UniXNU-sheng/commit/4f681eef2cc57338d2ff3155438ee6582fc82a09)，保留此前的充电修订与[分析记录](sheng-driver-plans.md)。本分支改了板级驱动和测试，尚未完成目标内核构建或平板验收。仓库默认页大小及其他构建配置没有更改。
+
+## 在另一台电脑取回代码
+
+在新目录的上一级运行以下命令。Git 会从各自的源仓库取回锁定的驱动子模块。GitHub 的源码 ZIP 只包含主仓库文件，不能代替递归检出。构建所需的其他公共依赖见[仓库说明](../README.md)。
+
+```sh
+git clone --recurse-submodules --single-branch --branch codex/sheng-8gb-driver-repairs https://github.com/Steve233333/UniXNU-sheng.git
+cd UniXNU-sheng
+git submodule status --recursive
+```
+
+要保留修复代码并对照旧版，可另建一个工作目录。以下命令只对照主仓库源码。
+
+```sh
+git worktree add --detach ../sheng-before-repairs 4f681eef2cc57338d2ff3155438ee6582fc82a09
+```
+
+## 改动和边界
+
+| 路径 | 已实现 | 仍需验证 |
+| --- | --- | --- |
+| [电池管理](../package/ShengBattmgr.c) | 只在在线、标准 USB 类型和适配器读数相符、总线电压为正且不超过 5.5 V 时沿用原 SDP/CDP 策略。收到固件变更通知后撤销未发出的限流请求。[新增读数](../package/ShengChargeFlow.h)分开记录输入功率与双电芯净增量。 | 5.5 V 是跳过软件写入的保守阈值。固件继续管理专用充电器。稳定处于 HVDCP 的机器可能没有提速。未强设电流或额定功率，未改变认证或温控逻辑。 |
+| [睡眠唤醒](../package/ShengSleep.cpp) | 每轮按按键就绪状态和合盖策略选择候选源，交由 ArmCpu 与已启用中断取交集。恢复时补查电源键锁存，取消或恢复后清理旧来源。 | 测试没有运行 GIC、PMIC、PSCI 或面板硬件。保持原核心级配置，未启用整簇断电。 |
+| [电源键](../package/ShengKeyState.h)与[背光](../package/AppleARMBacklight.cpp) | 分开处理物理键、唤醒键和送给 macOS 的报告。保留原 420 ms 短按下限，采样漏掉一次松手时利用两次电源键中断识别下一次按压。连续 5 次读错后解除报告。重复亮屏通知共用首帧基准，再次息屏立即作废待执行的亮屏。 | 按键报告之后的行为由系统决定。未改锁屏验证、账号或密码。快速连按只额外排队一次。 |
+| [Wi-Fi 定位输入](../package/WifiNet.cpp) | 非定向缓存请求先返回现有结果。连接稳定 15 秒后，周边记录全部过期或只剩当前热点时，尝试异步刷新。常规间隔至少 60 秒，省电时 120 秒。睡眠、连接中、已有扫描时跳过。过期的缓存回调不能结束新的硬件扫描。 | 只改善系统可用的 Wi-Fi 数据。定位服务、授权与当地覆盖仍影响地图结果。没有伪造坐标或时间戳。 |
+| [前后摄](../package/ShengVirtualUvc.cpp) | 仅对硬件初始化前可回退的分配或映射失败重试。视频传输要求识别设备，切换镜头或管道时丢弃残帧。每次打开先建立序号基准，同一会话内最多容许连续两帧重复。无效画面标记 UVC ERR，连续 4 次无新帧后关流，按 0.5、1、2、4 秒退避。关闭时复查队列。 | 共享相机数据通路，按单路使用和切换验证。没有启用双路并发，也没有把后置景深探测当作独立视频。真实传感器、图像颜色和方向、macOS 枚举仍需核实。 |
+
+## 离线测试
+
+在仓库根目录使用 Python 3、C11 和 C++17 编译器。脚本只编译主机用例，在临时目录运行，不会连接设备、下载组件或构建启动镜像。
+
+```sh
+python3 scripts/check-sheng-repairs.py
+python3 scripts/check-sheng-repairs.py --debug
+```
+
+Windows 使用 `python` 也可。两种优化级别在 MinGW-w64 GCC 14.3 上均通过 8 组。电池管理 17,278 项，睡眠策略 467 项，盖子 71 项，扫描策略 99 项，跨模块逻辑 79 项，另有 UVC 协议、双摄工作线程和电源通知三组断言。脚本从驱动提取实际函数，主机替代时钟、传感器、USB 和系统通知。曾在亮屏等待期间再次息屏的用例中复现旧唤醒仍执行的问题，修正后该用例和后续再次亮屏均通过。没有编译完整 IOKit 或运行真实中断。
+
+## 上机核验
+
+以下为带有本分支代码的测试系统中的只读命令，旧镜像没有新增字段。已有无法唤醒记录时，先观察普通锁屏操作，避免反复强制睡眠。保留可启动的原系统和恢复途径。
+
+```sh
+sysctl -n kern.unixnu_charger_diag | grep -E '^(battery|charger|charge-flow|hvdcp):'
+sysctl -n kern.unixnu_disp_diag | grep -E '^\[(sleep|power key)'
+sysctl -n kern.unixnu_wifi_diag | head -2
+sysctl -n kern.unixnu_camera_diag
+```
+
+1. 同充电头、线材、负载和相近电量温度下比较 15 分钟的变化。`usb_mw` 是当次读数估算的输入毫瓦数，负一表示不可用。`delta_mah` 是本次窗口内两路电量计的净变化，可为负。比较前确认 `samples` 递增且 `seconds` 覆盖对照窗口。断线、双电芯读数失效或采样相隔超过 180 秒会重置窗口。不要用型号额定功率判断实测速度。
+2. 锁屏后唤醒，保持未解锁，松开再短按。检查 `from_sleep` 或 `from_blank`、`down` 和 `up` 是否按预期增加。记录 `will`、`sleeps` 和 `woke` 的差异，区分系统恢复与屏幕亮起。
+3. 定位授权正常时对比地图请求前后的 `cached`、`refresh`、`done`、`stale` 和 `copied`，独立确认地图实际更新。计数不等于定位成功。
+4. 分别预览后摄 `lens0`、前摄 `lens1`，再切回。检查 `probed`、`irq`、`hw`、`new` 和真实移动画面。持续增加的 `fill`、`grabfail` 或 `restart` 说明仍有问题。只需保留计数，无需共享图像、位置或无线网络标识。

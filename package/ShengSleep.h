@@ -77,13 +77,20 @@ static inline int sheng_sleep_swallow(int *pending, int pressed)
     return 0;
 }
 
-// For the wake log line: a source the board accepted, else the wake-after timer, a storm (a line kept firing and nothing was left to
-// wake the system), or nothing (a sleep that did not wait).
+// A shared line alone is not a usable wake path. Only arm the lid on a
+// closed cover with its wake policy enabled and a working keyboard probe.
+static inline unsigned sheng_sleep_paths(int buttons, int keyboard, int lid_enabled, int closed)
+{
+    return (buttons ? 1u : 0u) | ((keyboard && lid_enabled && closed) ? 2u : 0u);
+}
+
+// Board-sourced wakes have priority over generic ArmCpu reasons.
 static inline const char *sheng_sleep_woke_by(uint32_t armcpu_reason, int source)
 {
     if (source == ShengWakeLid) return "lid";
     if (source == ShengWakePower) return "power";
     if (armcpu_reason == SHENG_SLEEP_ARMCPU_TIMER) return "timer";
+    if (armcpu_reason == 4u) return "powerdown";
     return armcpu_reason == SHENG_SLEEP_ARMCPU_STORM ? "storm" : "nothing";
 }
 

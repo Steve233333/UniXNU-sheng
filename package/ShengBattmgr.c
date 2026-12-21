@@ -256,8 +256,14 @@ static void check_limit(ShengBattmgr *b)
     const int port = real_type > 0 ? real_type : adap;
     if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0;}
     if (adap != 1 && adap != 3) return;
-    if (real_type < 0 || !((b->valid >> BmUsbLimit) & 1u) || b->value[BmUsbLimit] < 0) return;
-    if (((b->valid >> BmUsbType) & 1u) && b->value[BmUsbType] >= 6 && b->value[BmUsbType] <= 8) return;
+    /* SDP/CDP votes belong only to a coherent standard USB supply.
+     * Never apply them to an elevated bus or during a mixed-type sample.
+     * The firmware owns dedicated/fast chargers and all thermal decisions. */
+    const uint64_t required = (UINT64_C(1) << BmUsbVoltage) | (UINT64_C(1) << BmUsbType) |
+                              (UINT64_C(1) << BmUsbLimit);
+    if ((b->valid & required) != required || b->value[BmUsbLimit] < 0 ||
+        b->value[BmUsbVoltage] <= 0 || b->value[BmUsbVoltage] > 5500000 ||
+        b->value[BmUsbType] != adap || (real_type && real_type != adap)) return;
     const uint32_t want = wanted_limit(b, port);
     if (!want || b->limit_tries >= 3) return;
     if (b->value[BmUsbLimit] >= (int32_t)want - 100000) return;
@@ -445,6 +451,8 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     const uint32_t type = le32(data + 4), opcode = le32(data + 8);
     if (opcode == SHENG_BATTMGR_OP_NOTIFICATION) {
         b->notifications++;
+        /* Invalidate unsent port votes on firmware events, not ordinary readbacks. */
+        b->limit_due = 0;
         sheng_battmgr_refresh(b, 0);
         return BmNotified;
     }

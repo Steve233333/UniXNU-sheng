@@ -7,7 +7,7 @@
 // Register layout as the mainline spmi-pmic-arb (version 7) and qcom-pdc (version 3.2: the enable bit sits in IRQ_i_CFG) drivers use it:
 // per APID in the "chnls" window +0x100 ACC_ENABLE, +0x104 IRQ_STATUS, +0x108 IRQ_CLEAR; the owner's accumulated status words at "intr" +
 // 0x1000 * EE + 4 * word; in the peripheral 0x10 RT_STS, 0x11 SET_TYPE, 0x12 POLARITY_HIGH, 0x13 POLARITY_LOW, 0x14 LATCHED_CLR, 0x15 EN_SET.
-// The interrupt handler acknowledges and wakes one thread; the thread reads the three levels and reports a change. Nothing polls.
+// The interrupt handler wakes one thread. Resample only while tracking an active key or recovering a failed read.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -16,10 +16,14 @@
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+extern "C" int sheng_backlight_is_blank(void) __attribute__((weak_import));
+extern "C" {extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));}
+extern "C" {uint32_t sheng_button_diag[6];}
 #endif
 extern "C" {
 #include "BootResetCore.h"
 #include "ShengSleep.h"
+#include "ShengKeyState.h"
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -46,8 +50,7 @@ volatile uint32_t gEvents;
 void (*volatile gSink)(void *, uint32_t);
 // Set by sheng_buttons_sleep_check when the power key woke the system: the thread then reports neither that press nor its release.
 int gSwallowPower;
-// Set with it: the thread asks the power manager for user activity once, which makes the wake a full one (the press itself is not reported).
-int gWakeUserActive;
+uint32_t gPowerEdges;
 void *volatile gSinkContext;
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
@@ -108,6 +111,7 @@ void buttonsIrq(void *) {
                 continue;
             }
             const uint32_t status = *apidReg(apid, kIrqStatus);
+            if (apid == gPon && (status & kPowerBit)) __atomic_fetch_add(&gPowerEdges, 1u, __ATOMIC_RELEASE);
             *apidReg(apid, kIrqClear) = status;
             if (status) br_write8(gChn.va, apid, kLatchedClr, (uint8_t)status);
             ours = true;
@@ -132,10 +136,11 @@ void buttonsIrq(void *) {
     thread_wakeup((event_t)&gEvents);
 }
 
-uint32_t pressed() {
+uint32_t pressed(bool &valid) {
     uint8_t pon = 0, gpio = 0xff;
     uint32_t mask = 0;
-    if (!br_read8(gObs.va, &gArb, gPon, kRtSts, &pon)) {
+    valid = br_read8(gObs.va, &gArb, gPon, kRtSts, &pon) == 0;
+    if (valid) {
         if (pon & kPowerBit) mask |= kReportPower;
         if (pon & kResinBit) mask |= kReportVolumeDown;
     }
@@ -190,35 +195,40 @@ void buttonsThread(void *, wait_result_t) {
     uint32_t seen = gEvents, last = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // macOS loginwindow ignores a power button press shorter than its 350 ms debounce; hold a brief tap to 420 ms so a short press sleeps.
-    uint64_t powerHoldUntil = 0, powerHoldDelta = 0;
+    ShengKeyState key{};
+    uint64_t powerHoldDelta = 0, resampleDelta = 0;
+    nanoseconds_to_absolutetime(12ull * NSEC_PER_MSEC, &resampleDelta);
+    uint32_t edgeBase = 0;
     nanoseconds_to_absolutetime(420ull * NSEC_PER_MSEC, &powerHoldDelta);
 #endif
     for (;;) {
-        uint32_t mask = pressed();
+        bool valid = false;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        const bool physicalPower = (mask & kReportPower) != 0;
-        if (__atomic_exchange_n(&gWakeUserActive, 0, __ATOMIC_ACQ_REL)) {
-            if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
+        const uint32_t edges = __atomic_load_n(&gPowerEdges, __ATOMIC_ACQUIRE);
+        uint32_t mask = pressed(valid);
+        const bool woke = __atomic_exchange_n(&gSwallowPower, 0, __ATOMIC_ACQ_REL) != 0;
+        const bool sleeping = &sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE);
+        const bool blank = sheng_backlight_is_blank && sheng_backlight_is_blank();
+        const auto step = sheng_key_step(&key, mach_absolute_time(), powerHoldDelta, valid,
+                                         !!(mask & kReportPower), woke, blank, edges - edgeBase, sleeping);
+        __atomic_store_n(&sheng_button_diag[0], edges, __ATOMIC_RELAXED);
+        if (!valid) __atomic_fetch_add(&sheng_button_diag[1], 1u, __ATOMIC_RELAXED);
+        if (woke) __atomic_fetch_add(&sheng_button_diag[2], 1u, __ATOMIC_RELAXED);
+        if (step.wake) __atomic_fetch_add(&sheng_button_diag[3], 1u, __ATOMIC_RELAXED);
+        if (step.down && !(last & kReportPower)) __atomic_fetch_add(&sheng_button_diag[4], 1u, __ATOMIC_RELAXED);
+        if (!step.down && (last & kReportPower)) __atomic_fetch_add(&sheng_button_diag[5], 1u, __ATOMIC_RELAXED);
+        if (valid || !step.poll) edgeBase = edges;
+        if (!valid && step.poll) mask = (mask & ~kReportVolumeDown) | (last & kReportVolumeDown);
+        mask = (mask & ~kReportPower) | (step.down ? kReportPower : 0u);
+        if (step.wake) {
+            if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng display key");
         }
-#endif
+#else
+        uint32_t mask = pressed(valid);
         int swallow = __atomic_load_n(&gSwallowPower, __ATOMIC_ACQUIRE);
         if (swallow) {
             if (!sheng_sleep_swallow(&swallow, (mask & kReportPower) != 0)) mask &= ~kReportPower;
             __atomic_store_n(&gSwallowPower, swallow, __ATOMIC_RELEASE);
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-            powerHoldUntil = 0;
-#endif
-        }
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        const uint64_t nowAbs = mach_absolute_time();
-        if (!swallow) {
-            if ((mask & kReportPower) && !(last & kReportPower)) {
-                powerHoldUntil = nowAbs + powerHoldDelta;
-            } else if (!(mask & kReportPower) && (last & kReportPower) && powerHoldUntil && nowAbs < powerHoldUntil) {
-                mask |= kReportPower;
-            } else if (!(mask & kReportPower) || nowAbs >= powerHoldUntil) {
-                if (!(mask & kReportPower)) powerHoldUntil = 0;
-            }
         }
 #endif
         if (mask != last) {
@@ -228,8 +238,9 @@ void buttonsThread(void *, wait_result_t) {
             if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        if (powerHoldUntil && (last & kReportPower) && !physicalPower) {
-            assert_wait_deadline((event_t)&gEvents, THREAD_UNINT, powerHoldUntil);
+        if (step.poll) {
+            const uint64_t next = mach_absolute_time() + resampleDelta;
+            assert_wait_deadline((event_t)&gEvents, THREAD_UNINT, next);
         } else {
             assert_wait((event_t)&gEvents, THREAD_UNINT);
         }
@@ -270,9 +281,17 @@ extern "C" int sheng_buttons_sleep_check(void) {
     __asm__ volatile("dsb sy" ::: "memory");
     if (wake) {
         __atomic_store_n(&gSwallowPower, 1, __ATOMIC_RELEASE);
-        __atomic_store_n(&gWakeUserActive, 1, __ATOMIC_RELEASE);
     }
     return wake;
+}
+
+// In deep resume the GIC may report the lid summary before the PON line.
+// Inspect only our latched bit; do not acknowledge unrelated devices here.
+extern "C" int sheng_buttons_resume_latched(void) {
+    if (native_buttons_stats[0] != 3 || gPon < 0) return 0;
+    if (!(*apidReg(gPon, kIrqStatus) & kPowerBit)) return 0;
+    __atomic_store_n(&gSwallowPower, 1, __ATOMIC_RELEASE);
+    return 1;
 }
 
 extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) {

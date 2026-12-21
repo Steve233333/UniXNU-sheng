@@ -32,6 +32,18 @@ enum sheng_wifi_link {ShengWifiLinkNone, ShengWifiLinkJoining, ShengWifiLinkUp};
 
 static inline bool sheng_wifi_held_stale(uint32_t age_ms) {return age_ms > SHENG_WIFI_HELD_MS;}
 
+// Cached requests must still complete synchronously. Permit one background
+// refresh on demand when all visible neighbours have aged out, never a poll.
+static inline bool sheng_wifi_refresh_due(uint64_t now, uint64_t link_up, uint64_t last_scan,
+                                          uint64_t last_attempt, bool saving, bool busy, bool sleeping)
+{
+    const uint64_t interval = saving ? 120000u : 60000u;
+    if (busy || sleeping || !link_up || now < link_up || now - link_up < SHENG_WIFI_LINK_SETTLE_MS) return false;
+    if (last_scan && (now < last_scan || now - last_scan < interval)) return false;
+    if (last_attempt && (now < last_attempt || now - last_attempt < interval)) return false;
+    return true;
+}
+
 // A scan of these channels (count 0: of every channel) went on the air at now_ms. A channel beyond the places takes the oldest one.
 static inline void sheng_wifi_air_mark(struct sheng_wifi_air *air, const uint32_t *mhz, size_t count, uint64_t now_ms)
 {

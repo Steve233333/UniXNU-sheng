@@ -105,6 +105,7 @@ IOTimerEventSource *volatile gLidTimer;
 // 1 from the system's will-sleep notification (macOS platform sleep) until the display shows frames again after the wake
 // (lid_backlight_wake_ready): the panel is dark too.
 volatile uint32_t gSystemAsleep;
+volatile uint32_t gPowerTransition; // Ignore late compositor wakes until PM resumes or cancels.
 // 1 from the compositor's blank frame (sheng_backlight_display: WindowServer turned the display off) until the display shows frames
 // again after a frame with a surface came: the panel is dark too. gDisplayOn is 1 once such a frame came, so that a system wake that
 // ends with the display still off leaves the panel dark.
@@ -117,6 +118,19 @@ IOTimerEventSource *volatile gWakeTimer;
 uint32_t shownFrames(bool &counted) {
     counted = &native_legacy_swapstat != nullptr;
     return counted ? native_legacy_swapstat[7] + native_legacy_swapstat[9] + native_legacy_swapstat[10] : 0;
+}
+
+// One deadline per wake. The second callback must not discard a frame
+// already presented since the system-power notification. 2 = reserving.
+void beginDisplayWake() {
+    if (__atomic_load_n(&gPowerTransition, __ATOMIC_ACQUIRE)) return;
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&gWaking, &expected, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    bool counted = false;
+    __atomic_store_n(&gWakeFrames, shownFrames(counted), __ATOMIC_RELAXED);
+    __atomic_store_n(&gWakeAt, mach_absolute_time(), __ATOMIC_RELAXED);
+    expected = 2;
+    (void)__atomic_compare_exchange_n(&gWaking, &expected, 1u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
@@ -339,14 +353,19 @@ class ShengBacklight : public IOService {
     // then the level comes back.
     static void wakeFired(OSObject *owner, IOTimerEventSource *sender) {
         ShengBacklight *self = static_cast<ShengBacklight *>(owner);   // see impersonate()
-        if (!self || !__atomic_load_n(&gWaking, __ATOMIC_ACQUIRE)) return;
+        if (!self || __atomic_load_n(&gPowerTransition, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gWaking, __ATOMIC_ACQUIRE) != 1u) return;
+        const uint64_t start = __atomic_load_n(&gWakeAt, __ATOMIC_RELAXED);
+        const uint32_t baseline = __atomic_load_n(&gWakeFrames, __ATOMIC_RELAXED);
         bool counted = false;
         const uint32_t frames = shownFrames(counted);
         uint64_t ns = 0;
-        absolutetime_to_nanoseconds(now() - gWakeAt, &ns);
+        absolutetime_to_nanoseconds(now() - start, &ns);
         const uint64_t ms = ns / NSEC_PER_MSEC;
-        if (!lid_backlight_wake_ready(counted, gWakeFrames, frames, ms)) {sender->setTimeoutMS(20); return;}
-        __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+        if (!lid_backlight_wake_ready(counted, baseline, frames, ms)) {sender->setTimeoutMS(20); return;}
+        uint32_t active = 1;
+        if (__atomic_load_n(&gWakeAt, __ATOMIC_RELAXED) != start ||
+            !__atomic_compare_exchange_n(&gWaking, &active, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
         __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
         const bool displayOn = __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0;
         if (displayOn) {
@@ -354,7 +373,7 @@ class ShengBacklight : public IOService {
             if (&sheng_als_notify_display && !__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) sheng_als_notify_display(1);
         }
         IOLog("sheng backlight: %s %llu ms after the wake or the display coming on, %u frames shown%s\n",
-              displayOn ? "panel back to its level" : "display still off, panel stays dark", ms, frames - gWakeFrames,
+              displayOn ? "panel back to its level" : "display still off, panel stays dark", ms, frames - baseline,
               counted ? "" : " (no frame count)");
         if (self->published) self->setLevel(self->level);
     }
@@ -380,6 +399,7 @@ class ShengBacklight : public IOService {
     // it; the timers carry the change, so this never waits.
     static IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_t) {
         if (message == kIOMessageSystemWillSleep) {
+            __atomic_store_n(&gPowerTransition, 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gSystemAsleep, 1u, __ATOMIC_RELEASE);
             if (&sheng_als_notify_display) sheng_als_notify_display(0);
@@ -390,6 +410,12 @@ class ShengBacklight : public IOService {
         if (message == kIOMessageSystemWillNotSleep) {
             __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gPowerTransition, 0u, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) && __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE)) {
+                beginDisplayWake();
+                if (IOTimerEventSource *timer = gWakeTimer) timer->setTimeoutMS(20);
+                else {__atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE); __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);}
+            }
             if (&sheng_als_notify_display && !__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE)) sheng_als_notify_display(1);
             IOLog("sheng backlight: sleep cancelled, restoring panel level\n");
@@ -397,10 +423,8 @@ class ShengBacklight : public IOService {
             return kIOReturnSuccess;
         }
         if (message != kIOMessageSystemHasPoweredOn) return kIOReturnSuccess;
-        bool counted = false;
-        gWakeFrames = shownFrames(counted);
-        gWakeAt = now();
-        __atomic_store_n(&gWaking, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPowerTransition, 0u, __ATOMIC_RELEASE);
+        beginDisplayWake();
         IOLog("sheng backlight: system awake, panel waits for the display\n");
         if (IOTimerEventSource *timer = gWakeTimer) timer->setTimeoutMS(20);
         else {__atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE); __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
@@ -847,6 +871,12 @@ extern "C" void sheng_backlight_lid(bool closed) {
     if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
 }
 
+extern "C" int sheng_backlight_is_blank(void) {
+    return !__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE);
+}
+
 // The display as its swaps tell (LegacyDisplayProbe.cpp, LidClamshell.h lid_display_from_swap): off at the compositor's blank frame,
 // the panel goes dark; on at the next frame with a surface, it stays dark until the display shows frames again, as after a wake (until
 // then it shows the boot framebuffer the display blanked). Called from the swap validation of the compositor's thread for every frame
@@ -854,8 +884,10 @@ extern "C" void sheng_backlight_lid(bool closed) {
 extern "C" void sheng_backlight_display(bool on) {
     if (!on) {
         __atomic_store_n(&gDisplayOn, 0u, __ATOMIC_RELEASE);
-        if (__atomic_exchange_n(&gDisplayOff, 1u, __ATOMIC_ACQ_REL)) return;
+        // A second blank during the first-frame wait still cancels that wake,
+        // even though the physical panel has never left the dark state.
         __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+        if (__atomic_exchange_n(&gDisplayOff, 1u, __ATOMIC_ACQ_REL)) return;
         if (&sheng_als_notify_display) sheng_als_notify_display(0);
         IOLog("sheng backlight: display off, panel dark\n");
         if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
@@ -863,10 +895,8 @@ extern "C" void sheng_backlight_display(bool on) {
     }
     if (__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE)) return;
     if (__atomic_exchange_n(&gDisplayOn, 1u, __ATOMIC_ACQ_REL) || !__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE)) return;
-    bool counted = false;
-    gWakeFrames = shownFrames(counted);
-    gWakeAt = mach_absolute_time();
-    __atomic_store_n(&gWaking, 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gPowerTransition, __ATOMIC_ACQUIRE)) return;
+    beginDisplayWake();
     IOLog("sheng backlight: display on, panel waits for its frames\n");
     if (IOTimerEventSource *timer = gWakeTimer) timer->setTimeoutMS(20);
     else {__atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE); __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);

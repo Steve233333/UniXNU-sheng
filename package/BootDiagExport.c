@@ -346,6 +346,7 @@ extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
 extern volatile int32_t native_hvdcp_stats[15] __attribute__((weak_import));
+extern int32_t sheng_charge_flow[5] __attribute__((weak_import));
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   char text[1536];
@@ -375,6 +376,17 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
     int n = snprintf(text + at, sizeof text - at, f_chg,
                      c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&sheng_charge_flow) {
+    const int32_t gen = __atomic_load_n(&sheng_charge_flow[0], __ATOMIC_ACQUIRE);
+    int32_t d[4];
+    for (unsigned i = 0; i < 4; ++i) d[i] = __atomic_load_n(&sheng_charge_flow[i+1], __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (gen && !(gen & 1) && gen == __atomic_load_n(&sheng_charge_flow[0], __ATOMIC_RELAXED)) {
+      static const char f_flow[] BDE_DC = "charge-flow: usb_mw=%d seconds=%d delta_mah=%d samples=%d\n";
+      int n = snprintf(text + at, sizeof text - at, f_flow, d[0], d[1], d[2], d[3]);
+      if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    }
   }
   if (&native_hvdcp_stats && native_hvdcp_stats[0]) {
     static const char f_hv[] BDE_DC =
@@ -476,6 +488,8 @@ extern char native_wifi_note[128][112] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_note_n __attribute__((weak_import));
 extern volatile uint32_t native_wifi_text_n __attribute__((weak_import));
 extern size_t nw_wifi_diag_summary(char *, size_t) __attribute__((weak_import));
+extern uint32_t sheng_wifi_scan_diag[8] __attribute__((weak_import));
+extern uint32_t sheng_button_diag[6] __attribute__((weak_import));
 static int unixnu_wifi_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&native_wifi_stats) return ENOTSUP;
@@ -502,6 +516,14 @@ static int unixnu_wifi_diag SYSCTL_HANDLER_ARGS {
   int n = snprintf(text + at, kWifiDiagCap - at, f_wifi,
                    st, ep, mhi, nw_st, scans, frames, beacons, bss, err, lines, notes);
   if (n > 0) at += (size_t)n < kWifiDiagCap - at ? (size_t)n : kWifiDiagCap - at - 1;
+  if (&sheng_wifi_scan_diag && at + 1 < kWifiDiagCap) {
+    static const char fmt_scan[] BDE_DC =
+        "scan: cached=%u normal=%u refresh=%u failed=%u done=%u stale=%u copied=%u copyerr=%u\n";
+    uint32_t d[8];
+    for (unsigned i = 0; i < 8; ++i) d[i] = __atomic_load_n(&sheng_wifi_scan_diag[i], __ATOMIC_RELAXED);
+    n = snprintf(text + at, kWifiDiagCap - at, fmt_scan, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+    if (n > 0) at += (size_t)n < kWifiDiagCap - at ? (size_t)n : kWifiDiagCap - at - 1;
+  }
   if (&nw_wifi_diag_summary && at + 1 < kWifiDiagCap) {
     const size_t added = nw_wifi_diag_summary(text + at, kWifiDiagCap - at);
     at += added < kWifiDiagCap - at ? added : kWifiDiagCap - at - 1;
@@ -524,6 +546,37 @@ static int unixnu_wifi_diag SYSCTL_HANDLER_ARGS {
 static const char d_wifi_diag[] BDE_DC = "Read-only Wi-Fi bring-up, regulatory/5GHz channel state and recent driver notices";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_wifi_diag, "A",
             d_wifi_diag);
+
+extern volatile int32_t native_camera_stats[16] __attribute__((weak_import));
+extern uint32_t sheng_camera_stream_stats[2][8] __attribute__((weak_import));
+extern uint32_t sheng_uvc_stage(void) __attribute__((weak_import));
+
+static int unixnu_camera_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_camera_stats) return ENOTSUP;
+  static const char fmt_camera[] BDE_DC = "camera: stage=%d uvc=%u depth=%d\n";
+  static const char fmt_lens[] BDE_DC =
+    "lens%u: probed=%d error=%d hw=%d irq=%d starts=%u startfail=%u new=%u repeat=%u grabfail=%u fill=%u restart=%u short=%u\n";
+  const volatile int32_t *s = native_camera_stats;
+  char text[640];
+  int used = snprintf(text, sizeof text, fmt_camera, s[0], sheng_uvc_stage ? sheng_uvc_stage() : 0u, s[8]);
+  if (used < 0 || (size_t)used >= sizeof text) return EIO;
+  for (unsigned lens = 0; lens < 2; ++lens) {
+    uint32_t d[8] = {0};
+    if (&sheng_camera_stream_stats) {
+      for (unsigned i = 0; i < 8; ++i)
+        d[i] = __atomic_load_n(&sheng_camera_stream_stats[lens][i], __ATOMIC_RELAXED);
+    }
+    const int n = snprintf(text + used, sizeof text - (size_t)used, fmt_lens, lens, s[2 + lens*3], s[4 + lens*3],
+                           s[10 + lens], s[12 + lens], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+    if (n < 0 || (size_t)n >= sizeof text - (size_t)used) return EIO;
+    used += n;
+  }
+  return SYSCTL_OUT(req, text, (size_t)used + 1u);
+}
+static const char d_camera_diag[] BDE_DC = "Camera pipeline counters (lens0 rear, lens1 front)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_camera_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_camera_diag, "A", d_camera_diag);
 
 extern int sheng_fp_status_text(char *, size_t) __attribute__((weak_import));
 static int unixnu_fingerprint SYSCTL_HANDLER_ARGS {
@@ -1420,6 +1473,13 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     for (unsigned ti = 0; ti < 2; ++ti) {
       if (sheng_thermal_row(ti, trow, sizeof trow)) DD_PUT(f_row, trow);
     }
+  }
+  if (&sheng_button_diag) {
+    static const char f_key[] BL_DC_STR =
+      "[power key] edges=%u readerr=%u from_sleep=%u from_blank=%u down=%u up=%u\n";
+    uint32_t d[6];
+    for (unsigned i = 0; i < 6; ++i) d[i] = __atomic_load_n(&sheng_button_diag[i], __ATOMIC_RELAXED);
+    DD_PUT(f_key, d[0], d[1], d[2], d[3], d[4], d[5]);
   }
   if (&sheng_sleep_stats) {
     static const char f_slp[] BL_DC_STR =

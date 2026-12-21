@@ -321,7 +321,7 @@ int main(void)
 
     /* A computer's standard port (SDP) at 100 mA: after the cycle the limit goes up to 900 mA, once; the next cycle reads it back. */
     sheng_battmgr_init(&b);
-    usb[0] = 1; usb[6] = 1; usb[7] = 1; usb[5] = 100000; usb_set_count = 0; usb_set_result = 0;
+    usb[0] = 1; usb[1] = 5000000; usb[6] = 1; usb[7] = 1; usb[5] = 100000; usb_set_count = 0; usb_set_result = 0;
     sheng_battmgr_refresh(&b, 1);
     CHECK(run_cycle(&b) == BmBaseFields && b.limit_due == 900000);
     CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_USB_SET && le32(request + 16) == 5);
@@ -791,10 +791,7 @@ int main(void)
         board_answers = 0;
     }
 
-    /* SharkyWoA bm_evaluate_sdp_cdp_icl() parity:
-     * 1) BmUsbAdapter=6/7/8 (PD/DRP/PPS) never sends OP_USB_SET(5) even when BmRealType=1 (SDP) and ICL is low.
-     * 2) BmRealType=3 (CDP) beats BmUsbAdapter=1 (SDP) and sets 1500 mA.
-     * 3) BmRealType=6 (PD) beats BmUsbAdapter=1 (SDP) and never sends OP_USB_SET(5). */
+    /* Reject mixed reports, elevated bus voltage and pending pre-refresh votes. */
     {
         board_answers = 1;
         usb_set_count = 0;
@@ -807,7 +804,24 @@ int main(void)
         run_cycle(&b);
         CHECK(sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0);
 
-        usb[6] = 1; usb[7] = 1; board[0x07] = 3; /* adap=SDP, real_type=CDP -> 1500 mA */
+        usb[1] = 5000000; usb[6] = 1; usb[7] = 1; board[0x07] = 3;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        CHECK(!b.limit_due && sheng_battmgr_next(&b, request) == 0);
+        usb[6] = 3; usb[7] = 3; usb[1] = 8500000;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        CHECK(!b.limit_due && sheng_battmgr_next(&b, request) == 0);
+        usb[1] = 5000000;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        CHECK(b.limit_due == 1500000u);
+        memset(reply, 0, sizeof reply);
+        put32(reply, SHENG_BATTMGR_OWNER);
+        put32(reply + 8, SHENG_BATTMGR_OP_NOTIFICATION);
+        CHECK(sheng_battmgr_receive(&b, reply, 12) == BmNotified);
+        CHECK(!b.limit_due);
+        usb[1] = 8400000; usb[6] = 1; usb[7] = 2; board[0x07] = 132;
+        run_cycle(&b);
+        CHECK(!b.limit_due && sheng_battmgr_next(&b, request) == 0);
+        usb[1] = 5000000; usb[6] = 3; usb[7] = 3; board[0x07] = 3;
         sheng_battmgr_refresh(&b, 0);
         run_cycle(&b);
         CHECK(sheng_battmgr_next(&b, request) == 24);
