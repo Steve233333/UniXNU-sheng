@@ -367,6 +367,90 @@ int main(void)
     run_cycle(&b);
     CHECK(!b.limit_due && sheng_battmgr_next(&b, request) == 0);
 
+    /* Observed A-to-C 120 W charger: HVDCP Class-B (real=0x84/DCP), 8.4 V, firmware 1.6 A limit and 2.7 A max.
+     * Step by 400 mA to at most 2.7 A, preserving the original 1.6 A baseline. */
+    sheng_battmgr_init(&b);
+    board_answers = 1; board[7] = 0x84;
+    usb[0] = 1; usb[1] = 8403000; usb[3] = -1491000; usb[4] = 2700000; usb[5] = 1600000; usb[6] = 1; usb[7] = 2;
+    battery[0] = 1; battery[10] = 0; battery[13] = 2950;
+    usb_set_result = 0; usb_set_count = 0;
+    sheng_battmgr_refresh(&b, 0);
+    run_cycle(&b);
+    CHECK(b.limit_port == 0x84 && b.limit_baseline_ua == 1600000 && b.limit_due == 2000000);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_USB_SET &&
+          le32(request + 16) == 5 && le32(request + 20) == 2000000);
+    answer(request, reply);
+    CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.limit_sets == 1 && !b.limit_result);
+    run_cycle(&b);
+    CHECK(b.limit_due == 2400000 && usb_set_count == 1);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 2400000);
+    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+    run_cycle(&b);
+    CHECK(b.limit_due == 2700000);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 2700000);
+    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+    run_cycle(&b);
+    CHECK(!b.limit_due && b.limit_sets == 3 && b.limit_tries == 3 && usb_set_count == 3);
+
+    /* Overtemperature after a raise requests the saved baseline once and stops further raises on this cable. */
+    battery[13] = 4600;
+    sheng_battmgr_refresh(&b, 0);
+    run_cycle(&b);
+    CHECK(b.limit_due == 1600000 && b.limit_backoff);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 1600000);
+    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+    run_cycle(&b);
+    battery[13] = 2950;
+    sheng_battmgr_refresh(&b, 0);
+    run_cycle(&b);
+    CHECK(!b.limit_due && b.limit_backoff && usb_set_count == 4);
+
+    /* Bus sag below 7 V after a step-up also backs off to the captured baseline. */
+    sheng_battmgr_init(&b);
+    usb[0] = 1; usb[1] = 8403000; usb[3] = -1491000; usb[4] = 2700000; usb[5] = 1600000; usb[6] = 1; usb[7] = 2;
+    battery[0] = 1; battery[10] = 0; battery[13] = 2950; usb_set_result = 0; usb_set_count = 0;
+    sheng_battmgr_refresh(&b, 0);
+    run_cycle(&b);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 2000000);
+    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+    run_cycle(&b);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 2400000);
+    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+    usb[1] = 6800000;
+    run_cycle(&b);
+    CHECK(b.limit_due == 1600000 && b.limit_backoff);
+
+    /* A missing temperature reading, invalid max, refusal or timeout never escalates. */
+    sheng_battmgr_init(&b);
+    usb[0] = 1; usb[1] = 8403000; usb[3] = -1491000; usb[4] = 2700000; usb[5] = 1600000; usb[6] = 1; usb[7] = 2;
+    battery[0] = 1; battery[10] = 0; battery[13] = 2950; usb_set_result = 0; failing_battery = 13;
+    sheng_battmgr_refresh(&b, 0);
+    run_cycle(&b);
+    CHECK(!b.limit_due);
+    failing_battery = 0xffffffffu;
+    usb[4] = 1500000;
+    sheng_battmgr_refresh(&b, 0);
+    run_cycle(&b);
+    CHECK(!b.limit_due);
+    usb[4] = 2700000; usb[5] = 1600000; usb_set_result = 7;
+    sheng_battmgr_refresh(&b, 0);
+    run_cycle(&b);
+    CHECK(b.limit_due == 2000000);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 2000000);
+    answer(request, reply);
+    CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.limit_result == 7 && b.limit_backoff);
+    run_cycle(&b);
+    CHECK(!b.limit_due);
+
+    sheng_battmgr_init(&b);
+    usb[0] = 1; usb[1] = 8403000; usb[3] = -1491000; usb[4] = 2700000; usb[5] = 1600000; usb[6] = 1; usb[7] = 2;
+    battery[0] = 1; battery[10] = 0; battery[13] = 2950; usb_set_result = 0;
+    sheng_battmgr_refresh(&b, 0);
+    run_cycle(&b);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 2000000);
+    sheng_battmgr_timeout(&b);
+    CHECK(b.limit_result == -60 && b.limit_backoff && b.limit_due == 1600000);
+
     /* Stale/default BmPowerMax (33 W) on CDP or unverified DCP does not override measured V*I; verified PD uses BmPowerMax. */
     board_answers = 1;
     board[0x8a] = 3100000; board[0x8b] = 4600000; board[0xa6] = 3139000; board[0xa7] = 4487000;

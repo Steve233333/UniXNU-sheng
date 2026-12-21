@@ -85,6 +85,7 @@ namespace {
 volatile int gKeyboardAttached = -1;
 IOInterruptEventSource *volatile gKeyboardInbox;
 constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;
+constexpr uint32_t kHvdcpDwellMs = 5000, kHvdcpMonitorMs = 10000;
 uint64_t chargeNowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
 void chargeRandom(void *bytes, uint32_t count) {read_random(bytes, count);}
 void chargeHmac(const uint8_t *key, uint32_t keyBytes, const uint8_t *message, uint32_t bytes, uint8_t digest[32]) {
@@ -127,6 +128,7 @@ class ShengBattery : public IOPMPowerSource {
     uint32_t sdpLimit = 0;
     ShengAdspChannel *channel = nullptr;
     IOTimerEventSource *ucsiTimer = nullptr;
+    uint64_t hvdcpDwellUntil = 0;
     uint8_t ucsiOut[kMessage];
     // Diagnosis (boot argument ucsi-delay, seconds): the first UCSI command (PPM_RESET) waits this long after the channel came up, so the
     // charger rows before it show what the port was doing without the reset.
@@ -294,8 +296,21 @@ class ShengBattery : public IOPMPowerSource {
     void pump() {
         if (!wasUp) return;
         if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0 || bm.suspend_in_flight >= 0) return;
+        if (bm.limit_due && bm.limit_port == (int32_t)SHENG_BATTMGR_HVDCP_CLASS_B &&
+            bm.limit_due > bm.limit_baseline_ua) {
+            const uint64_t now = chargeNowMs();
+            if (now < hvdcpDwellUntil) {
+                request->setTimeoutMS((uint32_t)(hvdcpDwellUntil - now));
+                return;
+            }
+        }
         uint8_t out[SHENG_CHARGE_REQUEST_BYTES];
         uint32_t n = sheng_battmgr_next(&bm, out);
+        if (n && bm.limit_in_flight && bm.limit_port == (int32_t)SHENG_BATTMGR_HVDCP_CLASS_B &&
+            bm.limit_in_flight > bm.limit_baseline_ua) {
+            hvdcpDwellUntil = chargeNowMs() + kHvdcpDwellMs;
+            refresh->setTimeoutMS(kHvdcpMonitorMs);
+        }
         if (!n) {
             if (auth.state == ChargeHostRole) {
                 // While DP Alt-Mode is active (e.g. PD pass-through charging on a C-to-DP hub),
@@ -623,6 +638,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
                 self->lastChargeFaulted = false;
+                self->hvdcpDwellUntil = 0;
                 sheng_battmgr_init(&self->bm);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
@@ -660,6 +676,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
                 self->lastChargeFaulted = false;
+                self->hvdcpDwellUntil = 0;
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
@@ -746,7 +763,11 @@ class ShengBattery : public IOPMPowerSource {
         self->syncChargeLimit();
         sheng_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
         self->handle(BmAnswer);
-        sender->setTimeoutMS(kRefreshMs);
+        const bool hvdcpRaised = self->bm.limit_port == (int32_t)SHENG_BATTMGR_HVDCP_CLASS_B &&
+                                 self->bm.limit_baseline_ua &&
+                                 (self->bm.valid >> BmUsbLimit & 1u) &&
+                                 self->bm.value[BmUsbLimit] > (int32_t)self->bm.limit_baseline_ua + 100000;
+        sender->setTimeoutMS(hvdcpRaised ? kHvdcpMonitorMs : kRefreshMs);
     }
     static void authAction(OSObject *owner, IOTimerEventSource *) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);

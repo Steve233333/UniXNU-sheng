@@ -202,6 +202,10 @@ jobs:
         run: |
           test "$OS_INPUT/$PAGE_INPUT/$RAM_INPUT/$DATA_GIB/$INIT_DATA" = macos/4k/8gb/84/true
 
+      - name: verify repair host tests
+        working-directory: device
+        run: python3 scripts/check-sheng-repairs.py
+
       - name: package
         working-directory: device
         env:

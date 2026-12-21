@@ -237,11 +237,48 @@ void sheng_battmgr_cable_changed(ShengBattmgr *b)
     b->limit_due = 0;
     b->limit_port = -1;
     b->limit_tries = 0;
+    b->limit_baseline_ua = 0;
+    b->limit_backoff = 0;
     b->skip_icl_once = b->cursor != NO_CYCLE;
 }
 
 /* USB_TYPE alone can say SDP on an unplugged tablet or a dedicated charger.
  * Require an online port, a positive SDP/CDP adapter ID and a valid limit. */
+static void check_hvdcp_limit(ShengBattmgr *b)
+{
+    const uint32_t required = (UINT64_C(1) << BmUsbVoltage) | (UINT64_C(1) << BmUsbLimit) |
+                              (UINT64_C(1) << BmUsbMax) | (UINT64_C(1) << BmTemperature);
+    const int online = ((b->valid >> BmUsbOnline) & 1u) && b->value[BmUsbOnline] == 1;
+    const int charging = !((b->valid >> BmStatus) & 1u) || b->value[BmStatus] == 1;
+    const int suspended = ((b->valid >> BmInputSuspend) & 1u) && b->value[BmInputSuspend] != 0;
+    if (!online || !charging || suspended || (b->valid & required) != required) return;
+    const int32_t vbus = b->value[BmUsbVoltage];
+    const int32_t current = b->value[BmUsbLimit];
+    const int32_t maximum = b->value[BmUsbMax];
+    const int32_t temp = b->value[BmTemperature];
+    const int32_t thermal = ((b->valid >> BmThermalLevel) & 1u) ? b->value[BmThermalLevel] : 0;
+    if (current < 1200000 || maximum < 1800000 || current > 3000000 || maximum > 6000000) return;
+    if (!b->limit_baseline_ua) b->limit_baseline_ua = (uint32_t)current;
+    if (b->limit_backoff) return;
+
+    const int vbus_bad = vbus < SHENG_BATTMGR_HVDCP_VBUS_MIN_UV || vbus > SHENG_BATTMGR_HVDCP_VBUS_MAX_UV;
+    const int temp_bad = temp < SHENG_BATTMGR_HVDCP_TEMP_MIN_C || temp > SHENG_BATTMGR_HVDCP_TEMP_MAX_C ||
+                         thermal > 1;
+    if (vbus_bad || temp_bad) {
+        if ((uint32_t)current > b->limit_baseline_ua + 100000u) {
+            b->limit_due = b->limit_baseline_ua;
+            b->limit_backoff = 1;
+        }
+        return;
+    }
+    uint32_t goal = (uint32_t)maximum;
+    if (goal > SHENG_BATTMGR_HVDCP_LIMIT_MAX_UA) goal = SHENG_BATTMGR_HVDCP_LIMIT_MAX_UA;
+    if ((uint32_t)current >= goal - 100000u || b->limit_tries >= 4u) return;
+    uint32_t next = (uint32_t)current + SHENG_BATTMGR_HVDCP_LIMIT_STEP_UA;
+    if (next > goal) next = goal;
+    b->limit_due = next;
+}
+
 static void check_limit(ShengBattmgr *b)
 {
     b->limit_due = 0;
@@ -249,12 +286,23 @@ static void check_limit(ShengBattmgr *b)
     if (!((b->valid >> BmUsbOnline) & 1u) || b->value[BmUsbOnline] != 1) {
         b->limit_port = -1;
         b->limit_tries = 0;
+        b->limit_baseline_ua = 0;
+        b->limit_backoff = 0;
         return;
     }
     const int adap = (b->valid >> BmUsbAdapter) & 1u ? b->value[BmUsbAdapter] : 0;
     const int real_type = (b->valid >> BmRealType) & 1u ? b->value[BmRealType] : 0;
     const int port = real_type > 0 ? real_type : adap;
-    if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0;}
+    if (port != b->limit_port) {
+        b->limit_port = port;
+        b->limit_tries = 0;
+        b->limit_baseline_ua = 0;
+        b->limit_backoff = 0;
+    }
+    if (adap == 2 && (uint32_t)real_type == SHENG_BATTMGR_HVDCP_CLASS_B) {
+        check_hvdcp_limit(b);
+        return;
+    }
     if (adap != 1 && adap != 3) return;
     /* SDP/CDP votes belong only to a coherent standard USB supply.
      * Never apply them to an elevated bus or during a mixed-type sample.
@@ -436,7 +484,17 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
         }
         return;
     }
-    if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return;}
+    if (b->limit_in_flight) {
+        const uint32_t sent = b->limit_in_flight;
+        b->limit_in_flight = 0;
+        b->limit_result = -60;
+        b->timeouts++;
+        if (b->limit_port == (int32_t)SHENG_BATTMGR_HVDCP_CLASS_B) {
+            b->limit_backoff = 1;
+            if (b->limit_baseline_ua && sent != b->limit_baseline_ua) b->limit_due = b->limit_baseline_ua;
+        }
+        return;
+    }
     if (b->cursor == NO_CYCLE || !b->in_flight) return;
     b->timeouts++;
     b->last_timeout = b->cursor;
@@ -520,6 +578,7 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
         if (!b->limit_in_flight || length < 24 || le32(data + 12) != 5) {b->ignored++; return BmIgnored;}
         b->limit_result = (int32_t)le32(data + 20);
         if (!b->limit_result) b->limit_sets++;
+        else if (b->limit_port == (int32_t)SHENG_BATTMGR_HVDCP_CLASS_B) b->limit_backoff = 1;
         b->limit_in_flight = 0;
         sheng_battmgr_refresh(b, 0);  /* read the limit back */
         return BmAnswer;

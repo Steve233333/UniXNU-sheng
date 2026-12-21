@@ -36,6 +36,13 @@ extern "C" {
 #define SHENG_BATTMGR_CHARGE_LIMIT_MAX 95u
 #define SHENG_BATTMGR_CHARGE_LIMIT_HYST 2u
 #define SHENG_BATTMGR_SUSPEND_MAX_TRIES 3u
+#define SHENG_BATTMGR_HVDCP_CLASS_B 0x84u
+#define SHENG_BATTMGR_HVDCP_LIMIT_STEP_UA 400000u
+#define SHENG_BATTMGR_HVDCP_LIMIT_MAX_UA 2700000u
+#define SHENG_BATTMGR_HVDCP_VBUS_MIN_UV 7000000
+#define SHENG_BATTMGR_HVDCP_VBUS_MAX_UV 10000000
+#define SHENG_BATTMGR_HVDCP_TEMP_MIN_C 1500
+#define SHENG_BATTMGR_HVDCP_TEMP_MAX_C 4500
 #define SHENG_AC_DEBOUNCE_STEP_MS 500u
 #define SHENG_AC_DEBOUNCE_MIN_STEP_MS 450u
 #define SHENG_AC_DEBOUNCE_CONFIRMS 2u
@@ -70,6 +77,8 @@ typedef struct {
     int32_t limit_port;
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
     uint8_t skip_icl_once;  /* discard decisions spanning a UCSI cable edge */
+    uint32_t limit_baseline_ua; /* original HVDCP input limit for a reversible step-up */
+    uint8_t limit_backoff;      /* stop after a refusal, timeout, sag or overtemperature */
     int32_t limit_result;
     int8_t keyboard_wanted, keyboard_acked, keyboard_in_flight; /* -1 unknown/none, 0 detached, 1 attached */
     uint8_t keyboard_tries;

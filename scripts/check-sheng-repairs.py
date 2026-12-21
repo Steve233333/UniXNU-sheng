@@ -10,6 +10,7 @@ import tempfile
 
 PKG = Path(__file__).resolve().parents[1] / "package"
 TESTS = PKG / "tests"
+ROOT = Path(__file__).resolve().parents[1]
 
 def extract(out, filename, start, indent=""):
     src = (PKG / filename).read_text(encoding="utf-8")
@@ -27,6 +28,10 @@ def main():
     cxx = os.environ.get("CXX") or shutil.which("c++") or shutil.which("g++")
     if not cc or not cxx:
         raise SystemExit("C11 and C++17 compilers required")
+    board = (ROOT / "board.toml").read_text(encoding="utf-8")
+    location_fixup = "locationd,a99070,80e26b39,20008052"
+    if location_fixup not in board:
+        raise RuntimeError(f"board.toml is missing the verified {location_fixup} text fixup")
     suites = ["battmgr_host.c", "sheng_sleep_host.c", "lid_clamshell_host.c",
               "wifi_scan_policy_host.c", "sheng_uvc_host.cpp", "sheng_repair_host.cpp",
               "sheng_uvc_worker_host.cpp", "sheng_power_events_host.cpp"]
