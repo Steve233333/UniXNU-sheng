@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -36,14 +37,18 @@ def main():
     if ctx.args.data_ramdisk and not seed.is_file():
         raise SystemExit(f'Preserved Data seed not found: {seed}')
     if not seed.exists():
+        name = os.environ.get('UNIXNU_LAB_USERNAME', 'unixnu')
         password = os.environ.get('UNIXNU_LAB_PASSWORD', '')
+        if (not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]{0,31}', name) or
+                name.lower() in ('root', 'daemon', 'nobody')):
+            raise SystemExit(f'Invalid UNIXNU_LAB_USERNAME: {name!r}')
         if not password or '\0' in password:
             raise SystemExit('Set UNIXNU_LAB_PASSWORD to create the macOS administrator account')
         subprocess.run(['sudo', sys.executable, str(ROOT / 'scripts/make-macos-data-seed.py'),
                         str(source.disk_image('OS')), str(seed), '--gib',
                         str(ctx.board['payload']['runtime']['data_gib']), '--skip-setup',
                         '--user-stdin', '--auto-login'],
-                       input=json.dumps({'name': 'unixnu', 'password': password}).encode(), check=True)
+                       input=json.dumps({'name': name, 'password': password}).encode(), check=True)
         subprocess.run(['sudo', 'chown', str(os.getuid()), str(seed)], check=True)
     policies = ctx.work / 'policies'
     shipped_policies = ctx.device / 'scripts/policies' / ctx.work.parent.name
