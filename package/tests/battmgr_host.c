@@ -156,11 +156,11 @@ int main(void)
 
     /* A failing property is an error and stays invalid; the cycle goes on. */
     failing_battery = 13;
-    const uint32_t errors_before = b.errors;  /* the nine fast board properties this firmware refuses count too */
+    const uint32_t errors_before = b.errors;  /* the eighteen fast board properties this firmware refuses count too */
     sheng_battmgr_refresh(&b, 0);
     run_cycle(&b);
     sheng_battmgr_snapshot(&b, &s);
-    CHECK(b.errors == errors_before + 10 && s.temperature == 0 && !((b.valid >> BmTemperature) & 1));
+    CHECK(b.errors == errors_before + 19 && s.temperature == 0 && !((b.valid >> BmTemperature) & 1));
     failing_battery = 0xffffffffu;
 
     /* The fixed out-of-range temperature the firmware answers without a reading is no temperature. */
@@ -180,9 +180,21 @@ int main(void)
      * capacity property says; a gauge that stops answering falls back to the property. */
     board_answers = 1;
     board[0x8a] = 1000; board[0x8b] = 5000; board[0xa6] = 1000; board[0xa7] = 4800;
+    board[0x17] = 0x2717; board[0x19] = 1; board[0x16] = 0x1234;
+    board[0x32] = 0x12345678; board[0xe7] = 1; board[0x8f] = 1;
+    board[0x0d] = 0x100; board[0x0e] = 9000; board[0x0f] = 3500;
     battery[4] = 100;
     sheng_battmgr_refresh(&b, 0);
     run_cycle(&b);
+    CHECK(((b.valid >> BmAdapterSvid) & 1u) && b.value[BmAdapterSvid] == 0x2717);
+    CHECK(((b.valid >> BmPdo2) & 1u) && b.value[BmPdo2] == 1);
+    CHECK(((b.valid >> BmAdapterId) & 1u) && b.value[BmAdapterId] == 0x1234);
+    CHECK(((b.valid >> BmApdoMax) & 1u) && b.value[BmApdoMax] == 0x12345678);
+    CHECK(((b.valid >> BmPpsPtf) & 1u) && b.value[BmPpsPtf] == 1);
+    CHECK(((b.valid >> BmGaugeFast) & 1u) && b.value[BmGaugeFast] == 1);
+    CHECK(((b.valid >> BmVdmVersion) & 1u) && b.value[BmVdmVersion] == 0x100);
+    CHECK(((b.valid >> BmVdmVoltage) & 1u) && b.value[BmVdmVoltage] == 9000);
+    CHECK(((b.valid >> BmVdmTemperature) & 1u) && b.value[BmVdmTemperature] == 3500);
     sheng_battmgr_snapshot(&b, &s);
     CHECK(s.percent == 20 && s.charge_known && !s.critical);
     board[0xa6] = 4800;  /* rounds: 5800 * 100 / 9800 = 59.18 */

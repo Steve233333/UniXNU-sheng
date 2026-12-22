@@ -345,6 +345,7 @@ extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
+extern volatile int32_t native_charger_probe_stats[24] __attribute__((weak_import));
 extern volatile int32_t native_hvdcp_stats[17] __attribute__((weak_import));
 extern int32_t sheng_charge_flow[5] __attribute__((weak_import));
 extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
@@ -413,6 +414,15 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
     n = snprintf(text + at, sizeof text - at, f_pump,
                  a[22], a[23], a[24], a[25], a[26], a[27]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_charger_probe_stats) {
+    static const char f_probe[] BDE_DC =
+      "charger-probe: svid=%x pdo2=%x id=%x apdo=%d pps_ptf=%d fg_fast=%d vdm=%x/%d/%d power_max=%d pd_verified=%d fast=%d quick=%d pumps=%d/%d bus=%d/%d vbus=%d vbat=%d valid=%x cycles=%d err=%d to=%d\n";
+    const volatile int32_t *p = native_charger_probe_stats;
+    int n = snprintf(text + at, sizeof text - at, f_probe,
+                     p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10],
+                     p[11], p[12], p[13], p[14], p[15], p[16], p[17], p[18], p[19], p[20], p[22], p[23]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_charge_thermal_stats) {

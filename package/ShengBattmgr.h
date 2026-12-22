@@ -64,6 +64,11 @@ enum {
      * authentication of both cells, input suspended, battery health and state of health */
     BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmThermalLevel, BmChargeCurrent, BmRealType, BmPowerMax, BmPdVerified,
     BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmSmartChg, BmHealth, BmSoh, BmThermalLevelMax,
+    /* Read-only PD/PPS/VDM probe fields. These are read on every attachment, independent of
+     * the charger type, so the macOS driver can see what the ADSP exposes before deciding
+     * which stock AP-side path to run. They never drive policy. */
+    BmAdapterSvid, BmPdo2, BmAdapterId, BmApdoMax, BmPpsPtf, BmGaugeFast,
+    BmVdmVersion, BmVdmVoltage, BmVdmTemperature,
     /* Board GETs for an online HVDCP 3 Class B source only. No PD negotiation. */
     BmBaseFields, BmHvMatch = BmBaseFields, BmHvFast, BmHvQuick, BmHvPump1Ok, BmHvPump2Ok,
     BmHvPump1Bus, BmHvPump2Bus, BmHvBusMv, BmHvBatteryMv, BmFields

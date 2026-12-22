@@ -58,6 +58,18 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmHvBusMv] = {SHENG_BATTMGR_OP_BOARD_GET, 0x20, 0},
     [BmHvBatteryMv] = {SHENG_BATTMGR_OP_BOARD_GET, 0x23, 0},
     [BmThermalLevelMax] = {SHENG_BATTMGR_OP_BATTERY_GET, SHENG_BATTMGR_PROP_THERMAL_LEVEL_MAX, 1},
+    /* Read-only PD/PPS/VDM probe fields. Read on every attachment so the macOS
+     * classifier can see what the ADSP exposes even when authentication has not
+     * started. These values never drive policy. */
+    [BmAdapterSvid] = {SHENG_BATTMGR_OP_BOARD_GET, 0x17, 0},
+    [BmPdo2] = {SHENG_BATTMGR_OP_BOARD_GET, 0x19, 0},
+    [BmAdapterId] = {SHENG_BATTMGR_OP_BOARD_GET, 0x16, 0},
+    [BmApdoMax] = {SHENG_BATTMGR_OP_BOARD_GET, 0x32, 0},
+    [BmPpsPtf] = {SHENG_BATTMGR_OP_BOARD_GET, 0xe7, 0},
+    [BmGaugeFast] = {SHENG_BATTMGR_OP_BOARD_GET, 0x8f, 0},
+    [BmVdmVersion] = {SHENG_BATTMGR_OP_BOARD_GET, 0x0d, 0},
+    [BmVdmVoltage] = {SHENG_BATTMGR_OP_BOARD_GET, 0x0e, 0},
+    [BmVdmTemperature] = {SHENG_BATTMGR_OP_BOARD_GET, 0x0f, 0},
 };
 #define NO_CYCLE 0xff
 

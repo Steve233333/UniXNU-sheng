@@ -212,14 +212,52 @@ The ADSP firmware is therefore the lower half. The AP-side modules above are
 the upper half that must be ported into `ShengBattery.cpp`,
 `ShengBattmgr.c`, and `ShengChargeAuth.c`.
 
+## Read-only probe implementation
+
+The first macOS-side probe is now wired into the normal battery-manager
+refresh cycle in `ShengBattmgr.c`. These board properties are read on every
+attachment, independent of charger type and before authentication starts:
+
+- `0x17` adapter SVID
+- `0x19` PDO2
+- `0x16` adapter ID
+- `0x32` APDO max
+- `0xe7` PPS PTF
+- `0x8f` gauge fast-charge
+- `0x0d` VDM version
+- `0x0e` VDM voltage
+- `0x0f` VDM temperature
+
+The existing `0x33` power max, `0x18` PD verified, `0x2b` fast-charge mode,
+`0x31` quick-charge type, and BQ2597x pump telemetry remain in the same
+refresh. `ShengBattery.cpp` publishes the combined snapshot as
+`native_charger_probe_stats`, and `BootDiagExport.c` prints it as:
+
+```text
+charger-probe: svid=... pdo2=... id=... apdo=... pps_ptf=... fg_fast=...
+               vdm=... power_max=... pd_verified=... fast=... quick=...
+               pumps=... bus=... vbus=... vbat=... valid=... cycles=... err=... to=...
+```
+
+This probe is read-only. It does not start authentication, change limits, or
+enable the charge pump. Its purpose is to show what the ADSP exposes on the
+current attachment before the classifier/dispatch code is implemented.
+
+Host validation without the local ASan runtime (which hangs on this machine):
+
+- `battmgr_host`: PASS, 27,019 checks
+- `charge_thermal_host`: PASS, 227 checks
+- `charge_policy_host`: PASS
+- `charge_auth_host`: PASS
+- C++17 header check: PASS
+- `ShengBattery.cpp` / `ShengBattmgr.c` / `BootDiagExport.c` contract checks: PASS
+
 ## Next steps
 
 1. Finish the event-number and property-ID mapping from the jump tables and
    debugfs/property tables in the three modules.
-2. Add a read-only diagnostic probe in the macOS driver that queries the
-   ADSP properties (`real_type`, `pd_verified`, `pdo2`, `apdo_max`,
-   `power_max`, `fastchg_mode`, `pps_ptf`, and BQ2597x telemetry) on every
-   attachment, without changing limits.
+2. Boot a temporary diagnostic image and read `charger-probe:` on the current
+   attachment to confirm which ADSP properties are actually exposed.
 3. Implement the classifier/dispatch in `ShengBattery.cpp` and
    `ShengBattmgr.c` using the stock mapping, not a cable-specific branch.
 4. Port the FCC/ICL/thermal/JEITA voting policy and pump enable/disable path.

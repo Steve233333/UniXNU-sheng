@@ -80,6 +80,14 @@ extern "C" {volatile int32_t native_battery_raw[10];}
 // BmSmartChg read-back low nibble; [14] limit sets | tries << 8 | port type << 16, [15] last limit result
 extern "C" {volatile int32_t native_charger_stats[16];}
 extern "C" {volatile int32_t native_charger_auth_stats[32];}
+// Read-only PD/PPS/VDM probe values from the battery-manager refresh, independent of
+// authentication state: [0] adapter SVID, [1] PDO2, [2] adapter ID, [3] APDO max,
+// [4] PPS PTF, [5] gauge fast-charge, [6] VDM version, [7] VDM voltage,
+// [8] VDM temperature, [9] power max, [10] PD verified, [11] fast-charge mode,
+// [12] quick-charge type, [13] pump1 ok, [14] pump2 ok, [15] pump1 bus current,
+// [16] pump2 bus current, [17] pump bus voltage, [18] pump battery voltage,
+// [19] high valid mask (fields 32..63), [20] cycles, [21] responses, [22] errors, [23] timeouts.
+extern "C" {volatile int32_t native_charger_probe_stats[24];}
 extern "C" {volatile int32_t native_hvdcp_stats[17];}
 extern "C" {int32_t sheng_charge_flow[5];}
 // Charging thermal controller telemetry (ShengAdc5Gen3.h + ShengChargeThermal.h):
@@ -634,6 +642,22 @@ class ShengBattery : public IOPMPowerSource {
         native_charger_stats[13] = (int32_t)flags;
         native_charger_stats[14] = (int32_t)(bm.limit_sets | bm.limit_tries << 8 | (uint32_t)(bm.limit_port & 0xff) << 16);
         native_charger_stats[15] = bm.limit_result;
+        // Read-only PD/PPS/VDM probe. Unlike charger-auth diagnostics, these fields are
+        // refreshed for every attachment, even when authentication has not started.
+        static const int probeFields[] = {
+            BmAdapterSvid, BmPdo2, BmAdapterId, BmApdoMax, BmPpsPtf, BmGaugeFast,
+            BmVdmVersion, BmVdmVoltage, BmVdmTemperature, BmPowerMax, BmPdVerified,
+            BmHvFast, BmHvQuick, BmHvPump1Ok, BmHvPump2Ok, BmHvPump1Bus, BmHvPump2Bus,
+            BmHvBusMv, BmHvBatteryMv,
+        };
+        static_assert(sizeof(probeFields) / sizeof(probeFields[0]) == 19, "charger probe layout");
+        for (unsigned i = 0; i < 19; ++i)
+            native_charger_probe_stats[i] = ((bm.valid >> probeFields[i]) & 1u) ? bm.value[probeFields[i]] : -1;
+        native_charger_probe_stats[19] = (int32_t)(bm.valid >> 32);
+        native_charger_probe_stats[20] = (int32_t)bm.cycles_done;
+        native_charger_probe_stats[21] = (int32_t)bm.responses;
+        native_charger_probe_stats[22] = (int32_t)bm.errors;
+        native_charger_probe_stats[23] = (int32_t)bm.timeouts;
         // Keep the non-PD snapshot separate from MiPPS. Never turn an unread field into a zero.
         static const int hvFields[] = {
             BmAuthentic, BmSlaveAuthentic, BmHvMatch, BmHvFast, BmHvQuick,
