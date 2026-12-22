@@ -218,6 +218,7 @@ jobs:
           RAM_TARGET: ${{ inputs.ram }}
           USES_SEED: ${{ steps.refs.outputs.uses_seed }}
           UNIXNU_LAB_USERNAME: ${{ vars.UNIXNU_LAB_USERNAME || 'unixnu' }}
+          UNIXNU_LAB_USER: ${{ vars.UNIXNU_LAB_USERNAME || 'unixnu' }}
           UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
         run: |
           # The seed account comes from repository variables/secrets, never from

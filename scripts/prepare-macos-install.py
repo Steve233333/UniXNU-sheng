@@ -37,7 +37,7 @@ def main():
     if ctx.args.data_ramdisk and not seed.is_file():
         raise SystemExit(f'Preserved Data seed not found: {seed}')
     if not seed.exists():
-        name = os.environ.get('UNIXNU_LAB_USERNAME', 'unixnu')
+        name = os.environ.get('UNIXNU_LAB_USERNAME') or os.environ.get('UNIXNU_LAB_USER', 'unixnu')
         password = os.environ.get('UNIXNU_LAB_PASSWORD', '')
         if (not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]{0,31}', name) or
                 name.lower() in ('root', 'daemon', 'nobody')):
