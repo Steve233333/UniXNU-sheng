@@ -89,7 +89,7 @@ extern "C" {volatile int32_t native_charger_auth_stats[32];}
 // [19] high valid mask (fields 32..63), [20] cycles, [21] responses, [22] errors, [23] timeouts.
 extern "C" {volatile int32_t native_charger_probe_stats[24];}
 extern "C" {volatile int32_t native_hvdcp_stats[18];}
-extern "C" {int32_t sheng_charge_flow[5];}
+extern "C" {int32_t sheng_charge_flow[7];}
 // Charging thermal controller telemetry (ShengAdc5Gen3.h + ShengChargeThermal.h):
 // [0] flags (bit 0 enabled, 1 adc5 ready, 2 active, 3 fallback, 4 usb_hot; bits 8..9 profile; bits 10..11 jeita;
 //            bits 12..15 applied_level; bits 16..19 adc5 probe code; bits 20..27 adc5 valid_mask),
@@ -598,6 +598,26 @@ class ShengBattery : public IOPMPowerSource {
         const bool usb = online && valid(BmUsbVoltage) && valid(BmUsbCurrent) &&
                          bm.value[BmUsbVoltage] > 0 && bm.value[BmUsbCurrent] >= 0;
         const int mw = usb ? ShengChargeFlow::inputMw(bm.value[BmUsbVoltage] / 1000, bm.value[BmUsbCurrent] / 1000) : -1;
+        ShengBatterySnapshot snap;
+        sheng_battmgr_snapshot(&bm, &snap);
+        const int batteryMw = snap.voltage_mv > 0 ? ShengChargeFlow::signedMw(snap.voltage_mv, snap.current_ma) : -1;
+        int pumpMw = -1;
+        const uint32_t authPumpMask = (1u << ChargePump1Current) | (1u << ChargePump2Current) |
+                                      (1u << ChargePumpVoltage);
+        if ((auth.diagnostic_valid & authPumpMask) == authPumpMask) {
+            const int p1 = auth.diagnostic[ChargePump1Current];
+            const int p2 = auth.diagnostic[ChargePump2Current];
+            const int vbus = auth.diagnostic[ChargePumpVoltage];
+            if (p1 >= 0 && p2 >= 0 && vbus > 0 && p1 <= 20000 && p2 <= 20000)
+                pumpMw = ShengChargeFlow::signedMw(vbus, p1 + p2);
+        }
+        if (pumpMw < 0 && valid(BmHvPump1Bus) && valid(BmHvPump2Bus) && valid(BmHvBusMv)) {
+            const int p1 = bm.value[BmHvPump1Bus];
+            const int p2 = bm.value[BmHvPump2Bus];
+            const int vbus = bm.value[BmHvBusMv];
+            if (p1 >= 0 && p2 >= 0 && vbus > 0 && p1 <= 20000 && p2 <= 20000)
+                pumpMw = ShengChargeFlow::signedMw(vbus, p1 + p2);
+        }
         const bool pair = online && valid(BmGauge1Remaining) && valid(BmGauge2Remaining) &&
                           valid(BmGauge1Full) && valid(BmGauge2Full) &&
                           bm.value[BmGauge1Full] > 100000 && bm.value[BmGauge2Full] > 100000 &&
@@ -609,9 +629,11 @@ class ShengBattery : public IOPMPowerSource {
         // One writer, sysctl readers discard an observation if publication overlaps.
         __atomic_fetch_add(&sheng_charge_flow[0], 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&sheng_charge_flow[1], mw, __ATOMIC_RELAXED);
-        __atomic_store_n(&sheng_charge_flow[2], flow.elapsed, __ATOMIC_RELAXED);
-        __atomic_store_n(&sheng_charge_flow[3], flow.deltaMah, __ATOMIC_RELAXED);
-        __atomic_store_n(&sheng_charge_flow[4], flow.samples, __ATOMIC_RELAXED);
+        __atomic_store_n(&sheng_charge_flow[2], batteryMw, __ATOMIC_RELAXED);
+        __atomic_store_n(&sheng_charge_flow[3], pumpMw, __ATOMIC_RELAXED);
+        __atomic_store_n(&sheng_charge_flow[4], flow.elapsed, __ATOMIC_RELAXED);
+        __atomic_store_n(&sheng_charge_flow[5], flow.deltaMah, __ATOMIC_RELAXED);
+        __atomic_store_n(&sheng_charge_flow[6], flow.samples, __ATOMIC_RELAXED);
         __atomic_fetch_add(&sheng_charge_flow[0], 1, __ATOMIC_RELEASE);
     }
     void recordRaw() {

@@ -15,6 +15,13 @@ struct ShengChargeFlow {
         const int64_t mw = ((int64_t)mv * ma + 500) / 1000;
         return mw <= INT32_MAX ? (int)mw : -1;
     }
+    static int signedMw(int mv, int ma) {
+        if (mv <= 0) return -1;
+        const int64_t mw = ((int64_t)mv * ma) / 1000;
+        if (mw > 2147483647LL) return 2147483647;
+        if (mw < -2147483647LL - 1LL) return -2147483647 - 1;
+        return (int)mw;
+    }
     void reset() { active = elapsed = deltaMah = samples = 0; }
     void update(uint64_t now, bool usable, int mah) {
         if (!usable || mah < 0 || mah > 100000) {reset(); return;}

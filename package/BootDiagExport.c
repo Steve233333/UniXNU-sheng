@@ -347,7 +347,7 @@ extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
 extern volatile int32_t native_charger_probe_stats[24] __attribute__((weak_import));
 extern volatile int32_t native_hvdcp_stats[18] __attribute__((weak_import));
-extern int32_t sheng_charge_flow[5] __attribute__((weak_import));
+extern int32_t sheng_charge_flow[7] __attribute__((weak_import));
 extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -381,12 +381,12 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
   }
   if (&sheng_charge_flow) {
     const int32_t gen = __atomic_load_n(&sheng_charge_flow[0], __ATOMIC_ACQUIRE);
-    int32_t d[4];
-    for (unsigned i = 0; i < 4; ++i) d[i] = __atomic_load_n(&sheng_charge_flow[i+1], __ATOMIC_RELAXED);
+    int32_t d[6];
+    for (unsigned i = 0; i < 6; ++i) d[i] = __atomic_load_n(&sheng_charge_flow[i+1], __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (gen && !(gen & 1) && gen == __atomic_load_n(&sheng_charge_flow[0], __ATOMIC_RELAXED)) {
-      static const char f_flow[] BDE_DC = "charge-flow: usb_mw=%d seconds=%d delta_mah=%d samples=%d\n";
-      int n = snprintf(text + at, sizeof text - at, f_flow, d[0], d[1], d[2], d[3]);
+      static const char f_flow[] BDE_DC = "charge-flow: usb_mw=%d battery_mw=%d pump_mw=%d seconds=%d delta_mah=%d samples=%d\n";
+      int n = snprintf(text + at, sizeof text - at, f_flow, d[0], d[1], d[2], d[3], d[4], d[5]);
       if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
     }
   }
