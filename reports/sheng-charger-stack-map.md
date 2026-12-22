@@ -164,6 +164,26 @@ Voter names:
 the charger state. The exact field-to-name mapping still needs to be
 completed from `xm_battmngr_init.ko` and `qti_battery_charger.ko` write sites.
 
+`battmngr_notifier_call` in `xm_battmngr_init.ko` has an eight-entry jump
+table at `.rodata+0`. Decoding it gives the event dispatch:
+
+| Event | Handler |
+|---:|---|
+| 1 | `battery_process_event_fg` |
+| 2 | no-op |
+| 3 | `charger_process_event_mainchg` |
+| 4 | no-op |
+| 5 | `charger_process_event_mcu` |
+| 6 | `charger_process_event_irq` |
+| 7 | no-op |
+| 8 | `xm_charger_thermal` |
+
+`xm_get_chg_usb_type` has two special cases visible in the disassembly:
+`0x38` (56) with the `0x04`/`0x80` capability bits sets the
+`g_battmngr_noti+0x30` flag, and `0x3b` (59) maps to `usb_type = 6` (PD)
+when that flag is set. The normal path copies `g_battmngr_noti+0x22` into
+the charger's `real_type` field.
+
 ## Key symbols in xm_battmngr_init.ko
 
 - `xm_battmngr_probe`
