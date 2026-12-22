@@ -93,6 +93,7 @@ typedef struct {
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
     uint8_t skip_icl_once;  /* discard decisions spanning a UCSI cable edge */
     uint8_t limit_voter;    /* the in-flight limit write is the 28-byte voter form */
+    uint8_t limit_reply_bytes; /* bytes in the last limit-write reply (0 none) */
     uint32_t limit_baseline_ua; /* original HVDCP input limit for a reversible step-up */
     uint8_t limit_backoff;      /* stop after a refusal, timeout, sag or overtemperature */
     int32_t limit_result;

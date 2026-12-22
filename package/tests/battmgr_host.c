@@ -499,6 +499,19 @@ int main(void)
     sheng_battmgr_timeout(&b);
     CHECK(b.limit_result == -60 && b.limit_backoff && b.limit_due == 1600000);
 
+    /* A 28-byte opcode-0x51 voter reply is the stock success shape; do not
+     * mistake its vote-type echo at offset 20 for an error code. */
+    sheng_battmgr_init(&b);
+    b.limit_port = 0x84; b.limit_voter = 1; b.limit_in_flight = 2000000;
+    uint8_t voter_reply[28] = {0};
+    put32(voter_reply, SHENG_BATTMGR_OWNER); put32(voter_reply + 4, SHENG_BATTMGR_TYPE_REQUEST);
+    put32(voter_reply + 8, SHENG_BATTMGR_OP_BOARD_SET); put32(voter_reply + 12, SHENG_BATTMGR_VOTER_PROP);
+    put32(voter_reply + 16, 2000000); put32(voter_reply + 20, SHENG_BATTMGR_VOTER_ICL);
+    put32(voter_reply + 24, 1);
+    CHECK(sheng_battmgr_receive(&b, voter_reply, sizeof voter_reply) == BmAnswer &&
+          b.limit_result == 0 && b.limit_sets == 1 && b.limit_reply_bytes == sizeof voter_reply &&
+          !b.limit_voter && !b.limit_backoff);
+
     /* Stale/default BmPowerMax (33 W) on CDP or unverified DCP does not override measured V*I; verified PD uses BmPowerMax. */
     board_answers = 1;
     board[0x8a] = 3100000; board[0x8b] = 4600000; board[0xa6] = 3139000; board[0xa7] = 4487000;

@@ -88,7 +88,7 @@ extern "C" {volatile int32_t native_charger_auth_stats[32];}
 // [16] pump2 bus current, [17] pump bus voltage, [18] pump battery voltage,
 // [19] high valid mask (fields 32..63), [20] cycles, [21] responses, [22] errors, [23] timeouts.
 extern "C" {volatile int32_t native_charger_probe_stats[24];}
-extern "C" {volatile int32_t native_hvdcp_stats[17];}
+extern "C" {volatile int32_t native_hvdcp_stats[18];}
 extern "C" {int32_t sheng_charge_flow[5];}
 // Charging thermal controller telemetry (ShengAdc5Gen3.h + ShengChargeThermal.h):
 // [0] flags (bit 0 enabled, 1 adc5 ready, 2 active, 3 fallback, 4 usb_hot; bits 8..9 profile; bits 10..11 jeita;
@@ -673,6 +673,7 @@ class ShengBattery : public IOPMPowerSource {
             native_hvdcp_stats[14] = (int32_t)bm.cycles_done;
             native_hvdcp_stats[15] = (int32_t)(bm.limit_baseline_ua / 1000u);
             native_hvdcp_stats[16] = bm.limit_backoff;
+            native_hvdcp_stats[17] = bm.limit_reply_bytes;
             native_hvdcp_stats[0] = 1;
         }
     }

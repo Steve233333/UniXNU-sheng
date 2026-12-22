@@ -597,6 +597,7 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
         const uint32_t sent = b->limit_in_flight;
         b->limit_in_flight = 0;
         b->limit_voter = 0;
+        b->limit_reply_bytes = 0;
         b->limit_result = -60;
         b->timeouts++;
         if (b->limit_port == (int32_t)SHENG_BATTMGR_HVDCP_CLASS_B) {
@@ -631,7 +632,11 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
         const uint32_t prop = le32(data + 12);
         if (prop == SHENG_BATTMGR_VOTER_PROP) {
             if (!b->limit_voter) {b->ignored++; return BmIgnored;}
-            b->limit_result = (int32_t)le32(data + 20);
+            b->limit_reply_bytes = (uint8_t)(length > 255u ? 255u : length);
+            /* The stock battery_chg_callback accepts a 28-byte opcode-0x51 reply
+             * without reading a result field. A short 24-byte reply carries rc at
+             * offset 20. Treat the 28-byte form as success. */
+            b->limit_result = length == SHENG_BATTMGR_VOTER_BYTES ? 0 : (int32_t)le32(data + 20);
             if (!b->limit_result) b->limit_sets++;
             else if (b->limit_port == (int32_t)SHENG_BATTMGR_HVDCP_CLASS_B) b->limit_backoff = 1;
             b->limit_voter = 0;
@@ -726,6 +731,7 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     }
     if (opcode == SHENG_BATTMGR_OP_USB_SET) {
         if (!b->limit_in_flight || length < 24 || le32(data + 12) != 5) {b->ignored++; return BmIgnored;}
+        b->limit_reply_bytes = (uint8_t)(length > 255u ? 255u : length);
         b->limit_result = (int32_t)le32(data + 20);
         if (!b->limit_result) b->limit_sets++;
         else if (b->limit_port == (int32_t)SHENG_BATTMGR_HVDCP_CLASS_B) b->limit_backoff = 1;
