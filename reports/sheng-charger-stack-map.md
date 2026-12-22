@@ -218,6 +218,32 @@ chips present but not delivering bus current. The earlier 24-byte USB_SET
 writes returned result 0 but left ICL at 1.6 A; `ShengBattmgr.c` now uses the
 28-byte `0x51/0xE5/voter=2` form for the HVDCP step-up path.
 
+## Second hardware run: 65 W PD/PPS and 120 W HVDCP
+
+After the 28-byte voter reply fix, the device was tested with a 65 W
+Thunderbolt 4/5 C-to-C adapter and a 120 W A-to-C adapter.
+
+| Attachment | Detection | Limits | Pump telemetry | Actual battery net |
+|---|---|---|---|---:|
+| 65 W C-to-C, stable sample | `adap=8 real=8` (PD_PPS) | `icl=3000 max=3000 fcc=5000` | `ok=1/1 bus_current=1481/1273 mA bus_voltage=8625 mV` | `4.875 A × 4.241 V ≈ 20.7 W` |
+| 120 W A-to-C, stable sample | `adap=2 real=132` (HVDCP Class B) | `icl=2700 max=2700 fcc=5000 backoff=0` | `ok=1/1 bus_current=2465/0 mA bus_voltage=8681 mV` | `4.418 A × 4.236 V ≈ 18.7 W` |
+
+The 65 W PD/PPS path activates both BQ2597x pumps and reaches about 24 W at
+the pump bus and about 21 W at the battery. The generic PD/PPS adapter fails
+Xiaomi adapter authentication as expected (`charger-auth result=-60`,
+`adapter=0`), but the ADSP still allows the charge-pump path.
+
+The 120 W A-to-C path now reports `icl=2700`, `backoff=0`, `reply=24` and
+`res=0`, with pump 1 carrying about 2.4-2.55 A. It reaches about 21-22 W at
+the pump bus and about 19 W at the battery. The remaining limit is the
+single-pump HVDCP Class-B path; the current A-to-C cable does not show
+Xiaomi MiPPS auth (`svid=0`, `pdo2=0`, `pd_verified=0`, `fast=0`).
+
+One diagnostic caveat: `charge-flow usb_mw` still reads only a few hundred mW
+because `BmUsbCurrent` is reported as 69 mA in these charge-pump modes. Use
+battery current × battery voltage and pump bus current × bus voltage for the
+actual power calculation; the USB-current telemetry path needs a separate fix.
+
 ## Key symbols in xm_battmngr_init.ko
 
 - `xm_battmngr_probe`
