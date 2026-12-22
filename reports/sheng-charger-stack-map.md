@@ -1,0 +1,227 @@
+# Xiaomi Pad 6S Pro (sheng) AP-side charging stack map
+
+Date: 2026-12-23 (Asia/Shanghai)
+
+## Purpose
+
+This is the working map for porting the stock Android AP-side charging logic
+to the macOS/XNU driver. The stock ADSP firmware already contains the
+BQ2597x charge-pump state machine; the missing part is the AP-side charger
+classification, event dispatch, authentication trigger, FCC/ICL voting, and
+thermal/JEITA policy.
+
+The stock modules are not stripped, so function names, strings, relocation
+targets, and BTF are available for read-only analysis.
+
+## Source modules
+
+From `vendor_dlkm_a/lib/modules`:
+
+- `qti_battery_charger.ko` (360 KiB)
+- `xm_charger.ko` (92 KiB)
+- `xm_battmngr_init.ko` (25 KiB)
+
+All three are AArch64 Linux kernel modules with `vermagic=5.15.78` and
+`scmversion=g0436609d5582`. They cannot be loaded into XNU; their logic must be
+reimplemented in the macOS driver.
+
+## Recovered USB type table
+
+`qti_battery_charger.ko` contains the `power_supply_usb_type_text` pointer
+array. Resolving its `.rodata` relocations gives the exact enum order:
+
+| Value | Name |
+|---:|---|
+| 0 | `Unknown` |
+| 1 | `SDP` |
+| 2 | `DCP` |
+| 3 | `CDP` |
+| 4 | `ACA` |
+| 5 | `C` |
+| 6 | `PD` |
+| 7 | `PD_DRP` |
+| 8 | `PD_PPS` |
+| 9 | `BrickID` |
+
+`qc_power_supply_usb_type_text` gives the Xiaomi/QC-side type names:
+
+| Index | Name |
+|---:|---|
+| 0 | `HVDCP` |
+| 1 | `HVDCP_3` |
+| 2 | `HVDCP_3P5` |
+| 3 | `USB_FLOAT` |
+| 4 | `HVDCP_3` |
+
+The current macOS telemetry `adap=2 real=132` is not one of the standard
+`power_supply_usb_type_text` values; it is the firmware/QTI real-type encoding
+used by the Xiaomi stack. The exact mapping between `real_type` and the
+`XM_VBUS_USB_*` names still needs to be completed from the event/state-machine
+disassembly.
+
+## Key symbols in qti_battery_charger.ko
+
+Charger and USB property path:
+
+- `qti_battery_charger_get_prop`
+- `usb_psy_get_prop`, `usb_psy_set_prop`, `usb_psy_set_icl`
+- `battery_chg_update_usb_type_work`
+- `xm_batt_update_work`
+- `xm_charger_debug_info_print_work`
+- `get_batt_authentication`
+
+Debugfs / property nodes:
+
+- `authentic_show`, `authentic_store`
+- `slave_authentic_show`, `slave_authentic_store`
+- `pd_verifed_show`, `pd_verifed_store`
+- `pdo2_show`
+- `apdo_max_show`
+- `power_max_show`
+- `pps_ptf_show`, `pps_ptf_store`
+- `quick_charge_type_show`
+- `real_type_show`
+- `usb_real_type_show`
+- `bq2597x_chip_ok_show`, `bq2597x_slave_chip_ok_show`
+- `bq2597x_bus_current_show`, `bq2597x_slave_bus_current_show`
+- `bq2597x_bus_voltage_show`, `bq2597x_battery_voltage_show`
+- `bq2597x_battery_present_show`, `bq2597x_slave_battery_present_show`
+- `bq2597x_bus_delta_show`
+
+The module also exposes the Xiaomi property names:
+
+- `XM_PROP_REAL_TYPE`
+- `XM_PROP_PD_VERIFED`
+- `XM_PROP_PDO2`
+- `XM_PROP_APDO_MAX`
+- `XM_PROP_POWER_MAX`
+- `XM_PROP_FASTCHGMODE`
+- `XM_PROP_QUICK_CHARGE_TYPE`
+- `XM_PROP_PPS_PTF`
+- `XM_PROP_AUTHENTIC`, `XM_PROP_SLAVE_AUTHENTIC`
+- `XM_PROP_BQ2597X_CHIP_OK`, `XM_PROP_BQ2597X_SLAVE_CHIP_OK`
+- `XM_PROP_BQ2597X_BUS_CURRENT`, `XM_PROP_BQ2597X_SLAVE_BUS_CURRENT`
+- `XM_PROP_BQ2597X_BUS_VOLTAGE`, `XM_PROP_BQ2597X_BATTERY_VOLTAGE`
+- `XM_PROP_VDM_CMD_AUTHENTICATION`
+- `XM_PROP_VDM_CMD_CHARGER_VERSION`
+- `XM_PROP_VDM_CMD_CHARGER_VOLTAGE`
+- `XM_PROP_VDM_CMD_CHARGER_TEMP`
+- `XM_PROP_VDM_CMD_REVERSE_AUTHEN`
+
+## Key symbols in xm_charger.ko
+
+Charger event handlers:
+
+- `charger_process_event_pd`
+- `charger_process_event_cp`
+- `charger_process_event_mainchg`
+- `charger_process_event_mcu`
+- `charger_process_event_irq`
+- `xm_handler_adsp_workfunc`
+- `xm_charger_irq_workfunc`
+
+Charger policy and voting:
+
+- `xm_get_chg_usb_type`
+- `xm_charger_set_fastcharge_mode`
+- `xm_charger_get_fastcharge_mode`
+- `xm_charger_thermal`
+- `xm_charger_parse_dt_therm`
+- `xm_charger_create_votable`
+- `xm_charger_fcc_vote_callback`
+- `xm_charger_fv_vote_callback`
+- `xm_charger_icl_vote_callback`
+- `xm_charger_input_suspend_vote_callback`
+- `xm_charger_smart_batt_vote_callback`
+- `xm_charger_awake_vote_callback`
+- `bq_check_vote`
+- `charger_jeita_init`, `charger_jeita_start_stop`, `charger_jeita_deinit`
+- `xm_enable_charger`, `xm_disable_charger`
+
+Event and message names recovered from strings:
+
+- `BATTMNGR_EVENT_PD`
+- `BATTMNGR_EVENT_CP`
+- `BATTMNGR_EVENT_THERMAL`
+- `BATTMNGR_MSG_PD_ACTIVE`
+- `BATTMNGR_MSG_PD_VERIFED`
+- `BATTMNGR_MSG_CP_MASTER`
+- `BATTMNGR_MSG_CP_SLAVE`
+- `BATTMNGR_MSG_MAINCHG_TYPE`
+- `BATTMNGR_MSG_MCU_TYPE`
+- `BATTMNGR_MSG_PD_AUDIO`
+
+Voter names:
+
+- `BQ_FCC_VOTER`, `BQ_FV_VOTER`, `BQ_ICL_VOTER`
+- `JEITA_VOTER`
+- `THERMAL_DAEMON_VOTER`
+- `CHG_AWAKE_VOTER`, `CHG_INIT_VOTER`
+- `Nanosic_FCC`, `Nanosic_FV`, `Nanosic_ICL`
+
+`xm_get_chg_usb_type` disassembly confirms that it reads fields from
+`g_battmngr_noti` and writes the resulting `real_type`/`usb_type` back into
+the charger state. The exact field-to-name mapping still needs to be
+completed from `xm_battmngr_init.ko` and `qti_battery_charger.ko` write sites.
+
+## Key symbols in xm_battmngr_init.ko
+
+- `xm_battmngr_probe`
+- `battmngr_notifier_call`
+- `xm_battmngr_remove`
+- `xm_battmngr_shutdown`
+- `battery_process_event_fg`
+- `xm_charger_init`, `xm_charger_deinit`, `xm_charger_thermal`
+
+The module exports `g_battmngr` and registers `g_battmngr_noti`. Its strings
+list the full battery-manager property surface, including:
+
+- `real_type`, `pd_active`, `pd_verified`, `power_max`, `protocol_curr`,
+  `protocol_volt`, `typec_curr`, `typec_state`
+- `thermal_level`, `thermal_levels`, `thermal_mitigation`,
+  `thermal_mitigation_icl`, `thermal_mitigation_pd`,
+  `thermal_mitigation_pd_cp`, `thermal_mitigation_qc2`,
+  `thermal_mitigation_dcp`
+- `fcc_votable`, `fv_votable`, `usb_icl_votable`, `input_suspend_votable`,
+  `smart_batt_votable`, `awake_votable`
+- `ffc_cv`, `non_ffc_cc`, `non_ffc_cv`, `non_ffc_ieoc`, `ffc_ieoc_h`,
+  `ffc_ieoc_l`, `ffc_term_curr`
+- `jeita_fcc_cfg`, `jeita_fv_cfg`, `jeita_fcc_config`, `jeita_fv_config`,
+  `jeita_fcc_index`, `jeita_fv_index`, `jeita_hot_th`, `jeita_cold_th`
+- `fg1_*`, `fg2_*`, `batt_*`, `chg_*`, `cp_msg`, `pd_msg`, `mainchg_msg`,
+  `mcu_msg`, `fg_msg`, `irq_msg`
+
+This is the AP-side glue that the macOS driver currently lacks.
+
+## ADSP firmware boundary
+
+The stock ADSP firmware in `modem_a:/image/adsp.mdt` + `adsp.b*` already
+contains:
+
+- `battmngr_pd` / `pd_battmngr_init`
+- `BattMngrDevice`, `battmngr_platform`, `battmngr_plat_scpqchg_exfg_r1`,
+  `battmngr_plat_scpqchg_qbg_r1`
+- `BattMngrTech_Jeita_R1`
+- `BattMngrTech_BQG_Sha256_Auth_Start/Check`
+- `cp_charger.c` BQ2597x handling
+- `icm_mcp_bq_cv.c`, `icm_mcp_cv.c`, `icm_mcp_dx.c`,
+  `icm_mcp_wls_bq_cv.c`, `icm_scp_inov.c`, `icm_scp_svs.c`
+- PD/PPS contract and Xiaomi VDM authentication strings
+
+The ADSP firmware is therefore the lower half. The AP-side modules above are
+the upper half that must be ported into `ShengBattery.cpp`,
+`ShengBattmgr.c`, and `ShengChargeAuth.c`.
+
+## Next steps
+
+1. Finish the event-number and property-ID mapping from the jump tables and
+   debugfs/property tables in the three modules.
+2. Add a read-only diagnostic probe in the macOS driver that queries the
+   ADSP properties (`real_type`, `pd_verified`, `pdo2`, `apdo_max`,
+   `power_max`, `fastchg_mode`, `pps_ptf`, and BQ2597x telemetry) on every
+   attachment, without changing limits.
+3. Implement the classifier/dispatch in `ShengBattery.cpp` and
+   `ShengBattmgr.c` using the stock mapping, not a cable-specific branch.
+4. Port the FCC/ICL/thermal/JEITA voting policy and pump enable/disable path.
+5. Build a temporary test image and validate with `fastboot boot` before
+   writing any partition.
