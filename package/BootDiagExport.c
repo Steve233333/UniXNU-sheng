@@ -489,7 +489,6 @@ extern volatile uint32_t native_wifi_note_n __attribute__((weak_import));
 extern volatile uint32_t native_wifi_text_n __attribute__((weak_import));
 extern size_t nw_wifi_diag_summary(char *, size_t) __attribute__((weak_import));
 extern uint32_t sheng_wifi_scan_diag[8] __attribute__((weak_import));
-extern uint32_t sheng_button_diag[6] __attribute__((weak_import));
 static int unixnu_wifi_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&native_wifi_stats) return ENOTSUP;
@@ -1473,13 +1472,6 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     for (unsigned ti = 0; ti < 2; ++ti) {
       if (sheng_thermal_row(ti, trow, sizeof trow)) DD_PUT(f_row, trow);
     }
-  }
-  if (&sheng_button_diag) {
-    static const char f_key[] BL_DC_STR =
-      "[power key] edges=%u readerr=%u from_sleep=%u from_blank=%u down=%u up=%u\n";
-    uint32_t d[6];
-    for (unsigned i = 0; i < 6; ++i) d[i] = __atomic_load_n(&sheng_button_diag[i], __ATOMIC_RELAXED);
-    DD_PUT(f_key, d[0], d[1], d[2], d[3], d[4], d[5]);
   }
   if (&sheng_sleep_stats) {
     static const char f_slp[] BL_DC_STR =
