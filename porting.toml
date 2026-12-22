@@ -307,7 +307,7 @@ result = "On sheng, macOS 27.3 build 26C5035r reported hw.memsize 6914097152 and
 id = "storage"
 status = "implemented"
 components = ["ShengUfs", "VirtioMmioBlock", "RamBlock", "VerifiedRoot"]
-paths = ["drivers/ShengUfs", "scripts/*ufs*", "scripts/*storage*", "scripts/*userdata*", "scripts/*root*", "package/SourceRoot*", "package/SourceStorage*", "scripts/make-userdata-*", "scripts/make-nosetup-*", "scripts/make-sparse-*", "scripts/policies/**"]
+paths = ["drivers/ShengUfs", "scripts/*ufs*", "scripts/*storage*", "scripts/*userdata*", "scripts/*root*", "scripts/mark-sheng-slot-successful.py", "package/SourceRoot*", "package/SourceStorage*", "package/linux-log/slotctl.c", "package/linux-log/check-slotctl-host.py", "scripts/make-userdata-*", "scripts/make-nosetup-*", "scripts/make-sparse-*", "scripts/policies/**"]
 inputs = ["UFS host 0x01d84000/0x3000; PHY 0x01d80000/0x2000; GCC base 0x00100000.", "GCC AXI, AHB, UniPro, symbol and PHY auxiliary branches; power domains and firmware link state.", "Apps SMMU at 0x15000000, UFS stream 0x60, context-bank ownership, DMA width and cache maintenance.", "LUN 0 uses 4096-byte blocks; userdata spans LBAs 3094592 through 64007162."]
 configuration = ["iOS 17 uses CONFIG_XNU_NATIVE_UFS=y. The 23F84 source adapter uses the deferred source archive with native-source-storage=1 native-ufs-root=1; do not also install the old personality.", "userdata defines OS and SystemOS windows. 23F84 payload.adt.root_match_volume_uuid = 546DFF4A-4172-4026-9F1B-7FDAD45F3D2E."]
 procedure = ["Read https://unixnu.com/porting/ufs with this storage record.", "Inspect clock enables, power state, HCE/HCS, link state, request-list base and SMMU mappings before changing controller ownership.", "Validate SCSI capacity and GPT reads, then publish root windows and mount the configured root UUID.", "Verify persistent Data writes on the documented Data allocation with a recovery image available."]
@@ -396,6 +396,12 @@ reference = "https://github.com/UniXNU/ShengUfs/commit/d9cdb02ce0f9a601224612cbb
 revision = "d9cdb02ce0f9a601224612cbbc791dc71c101801"
 command = "git update-index --cacheinfo 160000,d9cdb02ce0f9a601224612cbbc791dc71c101801,drivers/ShengUfs"
 result = "Bumped drivers/ShengUfs to d9cdb02ce0f9a601224612cbbc791dc71c101801 (UniXNU/ShengUfs#21): aligns configureVerification() policy buffer allocation to PAGE_SIZE for 16K pages."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/linux-log/check-slotctl-host.py"
+command = "python3 package/linux-log/check-slotctl-host.py"
+result = "slotctl validates both primary/backup GPT CRCs, refuses inactive or mismatched slots, clears boot_b unbootable, sets its success bit, preserves all other Qualcomm A/B fields, and is idempotent. The 9,144-byte static aarch64 Linux executable compiles cleanly with clang and lld; on-device execution remains pending."
 
 [[area]]
 id = "display"
