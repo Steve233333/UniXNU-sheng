@@ -21,6 +21,8 @@
 #define SHENG_WIFI_LINK_SETTLE_MS 15000u
 #define SHENG_WIFI_RESCAN_MS 20000u
 #define SHENG_WIFI_AIR_CHANNELS 64u
+#define SHENG_WIFI_SCAN_SNAPSHOT_MAX 128u
+#define SHENG_WIFI_SCAN_AGE_SLACK_MS 5u
 
 // When each channel was last scanned on the air, in ms of a clock that starts above 0; 0: not yet. Zero-initialised.
 struct sheng_wifi_air {
@@ -28,9 +30,73 @@ struct sheng_wifi_air {
     uint32_t mhz[SHENG_WIFI_AIR_CHANNELS];
     uint64_t at_ms[SHENG_WIFI_AIR_CHANNELS];
 };
+// The BSS entries visible before a live scan, without the joined network. Ages are stamped at the
+// call and compared with the list published when the scan completes; the limit matches the module's
+// UI snapshot capacity.
+struct sheng_wifi_bss_stamp {
+    uint8_t bssid[6];
+    uint16_t unused;
+    uint32_t freq_mhz;
+    uint32_t age_ms;
+};
+struct sheng_wifi_bss_snapshot {
+    uint64_t started_ms;
+    uint32_t count;
+    uint32_t active;
+    struct sheng_wifi_bss_stamp entry[SHENG_WIFI_SCAN_SNAPSHOT_MAX];
+};
 enum sheng_wifi_link {ShengWifiLinkNone, ShengWifiLinkJoining, ShengWifiLinkUp};
 
 static inline bool sheng_wifi_held_stale(uint32_t age_ms) {return age_ms > SHENG_WIFI_HELD_MS;}
+
+static inline void sheng_wifi_bss_snapshot_prepare(struct sheng_wifi_bss_snapshot *snapshot)
+{
+    snapshot->started_ms = 0;
+    snapshot->count = 0;
+    snapshot->active = 0;
+}
+
+static inline void sheng_wifi_bss_snapshot_note(struct sheng_wifi_bss_snapshot *snapshot, const uint8_t bssid[6],
+                                                uint32_t freq_mhz, uint32_t age_ms)
+{
+    if (snapshot->count >= SHENG_WIFI_SCAN_SNAPSHOT_MAX) return;
+    struct sheng_wifi_bss_stamp *entry = &snapshot->entry[snapshot->count++];
+    for (unsigned i = 0; i < 6; ++i) entry->bssid[i] = bssid[i];
+    entry->unused = 0;
+    entry->freq_mhz = freq_mhz;
+    entry->age_ms = age_ms;
+}
+
+static inline void sheng_wifi_bss_snapshot_begin(struct sheng_wifi_bss_snapshot *snapshot, uint64_t now_ms)
+{
+    snapshot->started_ms = now_ms;
+    snapshot->active = 1;
+}
+
+static inline void sheng_wifi_bss_snapshot_clear(struct sheng_wifi_bss_snapshot *snapshot)
+{
+    sheng_wifi_bss_snapshot_prepare(snapshot);
+}
+
+// A new BSS, or one whose age shows it was heard during this scan. WifiScanPolicy.h is also
+// compiled for the host, so keep this independent of WifiNet.cpp's logging and clocks.
+static inline bool sheng_wifi_scan_cache_entry_changed(const struct sheng_wifi_bss_snapshot *snapshot,
+                                                        const uint8_t bssid[6], uint32_t freq_mhz,
+                                                        uint32_t age_ms, uint64_t now_ms)
+{
+    if (!snapshot->active) return false;
+    const uint64_t elapsed_ms = now_ms >= snapshot->started_ms ? now_ms - snapshot->started_ms : 0;
+    for (uint32_t i = 0; i < snapshot->count; ++i) {
+        const struct sheng_wifi_bss_stamp *entry = &snapshot->entry[i];
+        bool same = entry->freq_mhz == freq_mhz;
+        for (unsigned j = 0; same && j < 6; ++j) same = entry->bssid[j] == bssid[j];
+        if (!same) continue;
+        const uint64_t now_age = age_ms;
+        return now_age + SHENG_WIFI_SCAN_AGE_SLACK_MS < entry->age_ms ||
+               now_age + SHENG_WIFI_SCAN_AGE_SLACK_MS < elapsed_ms;
+    }
+    return true;
+}
 
 // Cached requests must still complete synchronously. Permit one background
 // refresh on demand when all visible neighbours have aged out, never a poll.

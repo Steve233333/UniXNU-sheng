@@ -98,7 +98,8 @@ enum {
 // for the scan-done event.
 enum { kScanTypeCached = 3 };
 // events
-enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
+enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10,
+       kEvScanCacheUpdated = 15 };
 // results of an association, as the framework numbers them
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
@@ -184,6 +185,7 @@ uint64_t gLastPsScanMs;
 unsigned gScanCursor, gScanning; // 0 idle, 1 on air, 2 delayed cache reply
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
 sheng_wifi_air gAir;
+sheng_wifi_bss_snapshot gScanCacheBefore;
 uint64_t gLinkUpMs;
 uint64_t continuous_ms() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns / 1000000; }
 bool gUserJoin;  // the wireless daemon joined, left or switched the radio itself: the unattended test join steps aside
@@ -280,12 +282,50 @@ void visible_status(nw_wifi_status &st) {
   }
 }
 
+// ---- published scan cache changes ----
+bool joined_bss(const nw_wifi_status &st, const nw_bss_info &b) {
+  return st.state >= NW_STA_AUTH && !memcmp(st.bssid, b.bssid, 6);
+}
+void begin_scan_cache_snapshot() {
+  sheng_wifi_bss_snapshot_prepare(&gScanCacheBefore);
+  if (!gPower || gLinkSuppressed) return;
+  nw_wifi_status st; visible_status(st);
+  const int count = nw_wifi_bss_count(), limit = count < static_cast<int>(SHENG_WIFI_SCAN_SNAPSHOT_MAX) ? count :
+                                                             static_cast<int>(SHENG_WIFI_SCAN_SNAPSHOT_MAX);
+  nw_bss_info b;
+  for (int i = 0; i < limit; ++i) {
+    if (nw_wifi_bss_get(i, &b)) { sheng_wifi_bss_snapshot_clear(&gScanCacheBefore); return; }
+    if (!joined_bss(st, b)) sheng_wifi_bss_snapshot_note(&gScanCacheBefore, b.bssid, b.freq_mhz, b.age_ms);
+  }
+  sheng_wifi_bss_snapshot_begin(&gScanCacheBefore, continuous_ms());
+}
+bool finish_scan_cache_snapshot() {
+  if (!gScanCacheBefore.active) return false;
+  bool changed = false;
+  if (gPower && !gLinkSuppressed && !__atomic_load_n(&gWifiSleeping, __ATOMIC_ACQUIRE)) {
+    nw_wifi_status st; nw_wifi_status_get(&st);
+    const uint64_t now = continuous_ms();
+    const int count = nw_wifi_bss_count(), limit = count < static_cast<int>(SHENG_WIFI_SCAN_SNAPSHOT_MAX) ? count :
+                                                               static_cast<int>(SHENG_WIFI_SCAN_SNAPSHOT_MAX);
+    nw_bss_info b;
+    for (int i = 0; i < limit; ++i) {
+      if (nw_wifi_bss_get(i, &b)) { changed = false; break; }
+      if (joined_bss(st, b)) continue;
+      if (sheng_wifi_scan_cache_entry_changed(&gScanCacheBefore, b.bssid, b.freq_mhz, b.age_ms, now)) { changed = true; break; }
+    }
+  }
+  sheng_wifi_bss_snapshot_clear(&gScanCacheBefore);
+  return changed;
+}
+
 // ---- what the module tells us ----
 void on_scan_done() {
   scanStat(4);
+  const bool cacheUpdated = finish_scan_cache_snapshot();
   __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
   gScanCursor = 0;
   post_event(kEvScanDone, nullptr, 0);
+  if (cacheUpdated) post_event(kEvScanCacheUpdated, nullptr, 0);
 }
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
 thread_call_t gCachedScan;
@@ -293,6 +333,7 @@ void cached_scan_done(thread_call_param_t, thread_call_param_t) {
   // A later hardware scan owns the completion if it replaced this cache reply.
   unsigned cached = 2;
   if (!__atomic_compare_exchange_n(&gScanning, &cached, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+  sheng_wifi_bss_snapshot_clear(&gScanCacheBefore);
   gScanCursor = 0;
   post_event(kEvScanDone, nullptr, 0);
 }
@@ -734,8 +775,14 @@ void refreshCachedNeighbours(const nw_wifi_status &st) {
   if (!__atomic_compare_exchange_n(&gNeighbourRefresh, &prev, now, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
   unsigned idle = 0;
   if (!__atomic_compare_exchange_n(&gScanning, &idle, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
-  if (!gPower || __atomic_load_n(&gWifiSleeping, __ATOMIC_ACQUIRE) ||
-      nw_wifi_scan_frequencies(nullptr, 0, nullptr, 0)) {
+  if (!gPower || __atomic_load_n(&gWifiSleeping, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    scanStat(3);
+    return;
+  }
+  begin_scan_cache_snapshot();
+  if (nw_wifi_scan_frequencies(nullptr, 0, nullptr, 0)) {
+    sheng_wifi_bss_snapshot_clear(&gScanCacheBefore);
     __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
     scanStat(3);
     return;
@@ -761,7 +808,7 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; log(6, "wifi-net: power set %u", in[2]); if (!gPower) { sheng_wifi_bss_snapshot_clear(&gScanCacheBefore); disconnect_user(); } nw_wifi_power(gPower); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
@@ -816,6 +863,7 @@ int apple80211(bool set, apple80211req &rq) {
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
         unsigned idle = 0;
         if (!__atomic_compare_exchange_n(&gScanning, &idle, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+        sheng_wifi_bss_snapshot_clear(&gScanCacheBefore);
         gScanCursor = 0;
         uint64_t at;
         clock_interval_to_deadline(2000, kMillisecondScale, &at);
@@ -824,11 +872,15 @@ int apple80211(bool set, apple80211req &rq) {
       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
       const unsigned prior = __atomic_exchange_n(&gScanning, 1u, __ATOMIC_ACQ_REL);
       const bool merged = prior == 1u;
+      if (!merged) begin_scan_cache_snapshot();
       gScanCursor = 0;
       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
                                             frequencies ? mhz : nullptr, frequencies);
       if (result) {
-        if (!merged) __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+        if (!merged) {
+          sheng_wifi_bss_snapshot_clear(&gScanCacheBefore);
+          __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+        }
         if (prior == 2u) post_event(kEvScanDone, nullptr, 0);
         return ENETDOWN;
       }
@@ -1068,6 +1120,7 @@ static bool gSleepM3;
 extern "C" void sheng_wifi_sleep_radio(int sleeping) {
   __atomic_store_n(&gWifiSleeping, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
   if (sleeping) {
+    sheng_wifi_bss_snapshot_clear(&gScanCacheBefore);
     const uint32_t level = __atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
     if (!level || gSleepRadioOff) return;
     if (!gPower) { sheng_wifi_sleep_stats[2] = sheng_wifi_sleep_stats[2] + 1; return; }

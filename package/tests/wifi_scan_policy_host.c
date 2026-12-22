@@ -101,6 +101,44 @@ static void more_channels_than_are_remembered_forget_the_oldest(void)
     CHECK(sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, settled, true, &neighbour, 1, now + SHENG_WIFI_RESCAN_MS + 1));
 }
 
+static void scan_cache_snapshot_reports_only_new_or_refreshed_bss(void)
+{
+    static struct sheng_wifi_bss_snapshot snapshot;
+    static const uint8_t a[6] = {0x02, 0, 0, 0, 0, 1};
+    static const uint8_t b[6] = {0x02, 0, 0, 0, 0, 2};
+    static const uint8_t c[6] = {0x02, 0, 0, 0, 0, 3};
+    sheng_wifi_bss_snapshot_prepare(&snapshot);
+    CHECK(!sheng_wifi_scan_cache_entry_changed(&snapshot, a, 2412, 0, 100000));
+
+    sheng_wifi_bss_snapshot_note(&snapshot, a, 2412, 5000);
+    sheng_wifi_bss_snapshot_note(&snapshot, b, 5180, 0);
+    sheng_wifi_bss_snapshot_note(&snapshot, a, 2437, 9000);   // same BSSID on another channel is another BSS
+    sheng_wifi_bss_snapshot_begin(&snapshot, 100000);
+
+    // An untouched entry aged by the scan time; refreshed entries moved to a newer heard time.
+    CHECK(!sheng_wifi_scan_cache_entry_changed(&snapshot, a, 2412, 7000, 102000));
+    CHECK(sheng_wifi_scan_cache_entry_changed(&snapshot, a, 2412, 1000, 102000));
+    CHECK(!sheng_wifi_scan_cache_entry_changed(&snapshot, b, 5180, 2000, 102000));
+    CHECK(!sheng_wifi_scan_cache_entry_changed(&snapshot, b, 5180, 1996, 102000));
+    CHECK(sheng_wifi_scan_cache_entry_changed(&snapshot, b, 5180, 1994, 102000));
+    CHECK(sheng_wifi_scan_cache_entry_changed(&snapshot, c, 5745, 10, 102000));
+    CHECK(sheng_wifi_scan_cache_entry_changed(&snapshot, a, 5825, 10, 102000));
+
+    sheng_wifi_bss_snapshot_prepare(&snapshot);
+    sheng_wifi_bss_snapshot_note(&snapshot, a, 2412, 10000);
+    sheng_wifi_bss_snapshot_begin(&snapshot, 100000);
+    // The age fell even though it remains older than the scan's elapsed time.
+    CHECK(sheng_wifi_scan_cache_entry_changed(&snapshot, a, 2412, 8000, 101000));
+    sheng_wifi_bss_snapshot_clear(&snapshot);
+    CHECK(!sheng_wifi_scan_cache_entry_changed(&snapshot, a, 2412, 0, 101000));
+
+    for (uint32_t i = 0; i < SHENG_WIFI_SCAN_SNAPSHOT_MAX + 4; ++i) {
+        const uint8_t id[6] = {0x02, 0, 0, 0, (uint8_t)(i >> 8), (uint8_t)i};
+        sheng_wifi_bss_snapshot_note(&snapshot, id, 2412, i);
+    }
+    CHECK(snapshot.count == SHENG_WIFI_SCAN_SNAPSHOT_MAX);
+}
+
 int main(void)
 {
     a_network_long_unheard_is_not_handed_out();
@@ -109,6 +147,7 @@ int main(void)
     on_a_settled_link_channels_just_on_the_air_are_not_scanned_again();
     a_scan_of_every_channel_counts_for_each();
     more_channels_than_are_remembered_forget_the_oldest();
+    scan_cache_snapshot_reports_only_new_or_refreshed_bss();
     printf("wifi scan policy: %u checks\n", checks);
     return 0;
 }
