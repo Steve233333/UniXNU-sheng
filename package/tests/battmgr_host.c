@@ -372,7 +372,8 @@ int main(void)
     sheng_battmgr_init(&b);
     board_answers = 1; board[7] = 0x84;
     usb[0] = 1; usb[1] = 8403000; usb[3] = -1491000; usb[4] = 2700000; usb[5] = 1600000; usb[6] = 1; usb[7] = 2;
-    battery[0] = 1; battery[10] = 0; battery[13] = 2950;
+    /* The real charge-thermal loop reports level 7/8 at normal battery temperatures. */
+    battery[0] = 1; battery[10] = 8; battery[11] = 15; battery[13] = 2950;
     usb_set_result = 0; usb_set_count = 0;
     sheng_battmgr_refresh(&b, 0);
     run_cycle(&b);
@@ -392,18 +393,33 @@ int main(void)
     run_cycle(&b);
     CHECK(!b.limit_due && b.limit_sets == 3 && b.limit_tries == 3 && usb_set_count == 3);
 
-    /* Overtemperature after a raise requests the saved baseline once and stops further raises on this cable. */
-    battery[13] = 4600;
+    /* Reaching the reported thermal maximum after a raise requests the saved baseline once and stops further raises. */
+    battery[10] = 15;
     sheng_battmgr_refresh(&b, 0);
     run_cycle(&b);
     CHECK(b.limit_due == 1600000 && b.limit_backoff);
     CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 1600000);
     answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
     run_cycle(&b);
-    battery[13] = 2950;
+    battery[10] = 8;
     sheng_battmgr_refresh(&b, 0);
     run_cycle(&b);
     CHECK(!b.limit_due && b.limit_backoff && usb_set_count == 4);
+
+    /* Overtemperature after a raise also requests the saved baseline once. */
+    sheng_battmgr_init(&b);
+    usb[0] = 1; usb[1] = 8403000; usb[3] = -1491000; usb[4] = 2700000; usb[5] = 1600000; usb[6] = 1; usb[7] = 2;
+    battery[0] = 1; battery[10] = 8; battery[11] = 15; battery[13] = 2950; usb_set_result = 0; usb_set_count = 0;
+    sheng_battmgr_refresh(&b, 0);
+    run_cycle(&b);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 2000000);
+    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+    run_cycle(&b);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 2400000);
+    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+    battery[13] = 4600;
+    run_cycle(&b);
+    CHECK(b.limit_due == 1600000 && b.limit_backoff);
 
     /* Bus sag below 7 V after a step-up also backs off to the captured baseline. */
     sheng_battmgr_init(&b);

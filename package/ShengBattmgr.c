@@ -328,14 +328,22 @@ static void check_hvdcp_limit(ShengBattmgr *b)
     const int32_t current = b->value[BmUsbLimit];
     const int32_t maximum = b->value[BmUsbMax];
     const int32_t temp = b->value[BmTemperature];
-    const int32_t thermal = ((b->valid >> BmThermalLevel) & 1u) ? b->value[BmThermalLevel] : 0;
+    const int thermal_valid = (b->valid >> BmThermalLevel) & 1u;
+    const int32_t thermal = thermal_valid ? b->value[BmThermalLevel] : 0;
+    const uint32_t thermal_max = sheng_battmgr_thermal_level_max(b);
     if (current < 1200000 || maximum < 1800000 || current > 3000000 || maximum > 6000000) return;
     if (!b->limit_baseline_ua) b->limit_baseline_ua = (uint32_t)current;
     if (b->limit_backoff) return;
 
     const int vbus_bad = vbus < SHENG_BATTMGR_HVDCP_VBUS_MIN_UV || vbus > SHENG_BATTMGR_HVDCP_VBUS_MAX_UV;
+    /* Sheng's official charging controller assigns normal operating levels 3..14
+     * (for example level 7/8 around 36 C).  The old HVDCP gate treated level > 1
+     * as an emergency and therefore blocked every step-up after charge-thermal
+     * was enabled.  Keep the battery-temperature guard and back off only at the
+     * reported maximum level, which supplies the final one-degree thermal margin. */
+    const int thermal_bad = thermal_valid && thermal >= (int32_t)thermal_max;
     const int temp_bad = temp < SHENG_BATTMGR_HVDCP_TEMP_MIN_C || temp > SHENG_BATTMGR_HVDCP_TEMP_MAX_C ||
-                         thermal > 1;
+                         thermal_bad;
     if (vbus_bad || temp_bad) {
         if ((uint32_t)current > b->limit_baseline_ua + 100000u) {
             b->limit_due = b->limit_baseline_ua;
