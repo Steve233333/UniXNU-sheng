@@ -89,7 +89,14 @@ def main():
     else:
         header = bytearray(page)
         header[:8] = b'ANDROID!'
-        struct.pack_into('<10I', header, 8, len(kernel), kernel_addr, len(ramdisk), 0x01000000, 0, 0x00f00000, tags, page, 0, os_version)
+        # The mainline sheng kernel is ~16.9 MB and starts at kernel_addr
+        # (0x8000 in the release image). The historical 0x01000000 ramdisk
+        # offset overlaps its tail and the bootloader rejects that layout.
+        # Leave a wide gap and keep the unused second-stage address zero.
+        ramdisk_addr = max(0x01000000, (kernel_addr + len(kernel) + 0x100000 + 0xfffff) & ~0xfffff)
+        if ramdisk_addr < 0x04000000:
+            ramdisk_addr = 0x04000000
+        struct.pack_into('<10I', header, 8, len(kernel), kernel_addr, len(ramdisk), ramdisk_addr, 0, 0, tags, page, 0, os_version)
         header[64:64 + len(cmdline)] = cmdline
         digest = hashlib.sha1()
         for blob in (kernel, ramdisk, b''):

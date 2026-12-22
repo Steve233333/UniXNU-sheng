@@ -7,6 +7,7 @@
 //
 // usage: slotctl --status DEVICE
 //        slotctl --mark-b-success DEVICE
+//        slotctl --activate-b-success DEVICE
 //
 // GPT attribute bits used by Qualcomm ABL (the high 16 bits of attributes):
 //   48..49 priority | 50 active | 51..53 retry count | 54 successful | 55 unbootable
@@ -288,6 +289,7 @@ static int open_gpt(const char *device, int write, struct GptDisk *d) {
   if (find_partition(gBackup, d->primary.count, "boot_b") != d->boot_b) return -9;
   if (d->boot_a >= 0 && find_partition(gBackup, d->primary.count, "boot_a") != d->boot_a) return -10;
   if (!bytes_equal(gPrimary + (u64)d->boot_b * kEntrySize, gBackup + (u64)d->boot_b * kEntrySize, kEntrySize)) return -11;
+  if (d->boot_a >= 0 && !bytes_equal(gPrimary + (u64)d->boot_a * kEntrySize, gBackup + (u64)d->boot_a * kEntrySize, kEntrySize)) return -12;
   return 0;
 }
 
@@ -329,22 +331,145 @@ static void print_status(const struct GptDisk *d) {
   print_slot("boot_b", d->boot_b, gPrimary + (u64)d->boot_b * kEntrySize);
 }
 
-static int verify_successful(const char *device) {
-  struct GptDisk d;
-  const int rc = open_gpt(device, 0, &d);
-  if (rc) return 10 - rc;
-  const u64 attr = ld64(gPrimary + (u64)d.boot_b * kEntrySize + 48);
-  if (!((attr >> 54) & 1U)) return 20;
-  if ((attr >> 55) & 1U) return 21;
-  return 0;
-}
-
 static void refresh_header_crc(u8 *raw, u32 header_size) {
   st32(raw + 16, 0);
   st32(raw + 16, crc32(raw, header_size));
 }
 
-static int mark_b_successful(const char *device) {
+static int entry_name_ascii(const u8 *entry, char *name, u32 capacity) {
+  u32 n = 0;
+  for (; n < 36; ++n) {
+    const u32 lo = entry[56 + 2 * n], hi = entry[57 + 2 * n];
+    if (!lo && !hi) {
+      if (!n || n >= capacity) return -1;
+      name[n] = 0;
+      return (int)n;
+    }
+    if (hi || lo < 0x20 || lo > 0x7e || n + 1 >= capacity) return -1;
+    name[n] = (char)lo;
+  }
+  return -1;
+}
+
+static int slot_suffix(const char *name, int length) {
+  if (length < 3 || name[length - 2] != '_') return -1;
+  if (name[length - 1] == 'a') return 0;
+  if (name[length - 1] == 'b') return 1;
+  return -1;
+}
+
+static int find_slot_partner(const u8 *entries, u32 count, const char *name, int length) {
+  char other[40];
+  if ((u32)length >= sizeof other) return -1;
+  for (u32 i = 0; i < count; ++i) {
+    const u8 *e = entries + (u64)i * kEntrySize;
+    if (!type_nonempty(e)) continue;
+    const int n = entry_name_ascii(e, other, sizeof other);
+    if (n != length) continue;
+    int same = 1;
+    for (int k = 0; k < length - 1; ++k) if (other[k] != name[k]) same = 0;
+    if (same && other[length - 1] != name[length - 1]) return (int)i;
+  }
+  return -1;
+}
+
+static void swap_type_guid(u8 *a, u8 *b) {
+  for (unsigned i = 0; i < 16; ++i) {
+    const u8 t = a[i]; a[i] = b[i]; b[i] = t;
+  }
+}
+
+static int activate_b_and_mark_successful(struct GptDisk *d) {
+  if (d->boot_a < 0 || d->boot_b < 0) return -1;
+  const u64 a_attr_off = (u64)d->boot_a * kEntrySize + 48;
+  const u64 b_attr_off = (u64)d->boot_b * kEntrySize + 48;
+  const u64 old_a = ld64(gPrimary + a_attr_off);
+  const u64 old_b = ld64(gPrimary + b_attr_off);
+  const int a_active = (int)((old_a >> 50) & 1U);
+  const int b_active = (int)((old_b >> 50) & 1U);
+  if (a_active == b_active) return -2;
+  const int need_swap = a_active && !b_active;
+
+  // Replicate Qualcomm ABL's SetActiveSlot + SwitchPtnSlots + MarkPtnActive:
+  // swap paired type GUIDs when moving A -> B, then set active bit 50 on
+  // every B partition and clear it on every A partition in both GPT copies.
+  for (u32 i = 0; i < d->primary.count; ++i) {
+    const u8 *primary = gPrimary + (u64)i * kEntrySize;
+    if (!type_nonempty(primary)) continue;
+    char name[40];
+    const int length = entry_name_ascii(primary, name, sizeof name);
+    const int suffix = length < 0 ? -1 : slot_suffix(name, length);
+    if (suffix != 0) continue;
+    const int partner = find_slot_partner(gPrimary, d->primary.count, name, length);
+    if (partner == -2) return -3;
+    if (partner < 0) continue;
+    const int backup_partner = find_slot_partner(gBackup, d->primary.count, name, length);
+    if (backup_partner != partner) return -4;
+    u8 *pa = gPrimary + (u64)i * kEntrySize;
+    u8 *pb = gPrimary + (u64)partner * kEntrySize;
+    u8 *ba = gBackup + (u64)i * kEntrySize;
+    u8 *bb = gBackup + (u64)partner * kEntrySize;
+    if (!bytes_equal(pa, ba, kEntrySize) || !bytes_equal(pb, bb, kEntrySize)) return -5;
+    if (need_swap) {
+      swap_type_guid(pa, pb);
+      swap_type_guid(ba, bb);
+    }
+    u64 aa = ld64(pa + 48), ab = ld64(pb + 48);
+    aa &= ~(1ULL << 50);
+    ab |= (1ULL << 50);
+    st64(pa + 48, aa); st64(pb + 48, ab);
+    st64(ba + 48, aa); st64(bb + 48, ab);
+  }
+
+  // Match Qualcomm SetActiveSlot for the boot entries, then mark B's boot
+  // partition successful (bit 54) with unbootable (bit 55) cleared.
+  const u64 new_a = (old_a & ~((3ULL << 48) | (1ULL << 50))) | (2ULL << 48);
+  const u64 new_b = (old_b & ~((3ULL << 48) | (1ULL << 50) | (7ULL << 51) | (1ULL << 55))) |
+                    (3ULL << 48) | (1ULL << 50) | (7ULL << 51) | (1ULL << 54);
+  st64(gPrimary + a_attr_off, new_a);
+  st64(gPrimary + b_attr_off, new_b);
+  st64(gBackup + a_attr_off, new_a);
+  st64(gBackup + b_attr_off, new_b);
+  return 0;
+}
+
+static int verify_slot_state(const char *device, int want_active_b) {
+  struct GptDisk d;
+  const int rc = open_gpt(device, 0, &d);
+  if (rc) return 2;
+  const u64 a_attr = d.boot_a >= 0 ? ld64(gPrimary + (u64)d.boot_a * kEntrySize + 48) : 0;
+  const u64 b_attr = ld64(gPrimary + (u64)d.boot_b * kEntrySize + 48);
+  if (!((b_attr >> 54) & 1U) || ((b_attr >> 55) & 1U)) return 3;
+  if (want_active_b && (!((b_attr >> 50) & 1U) || ((a_attr >> 50) & 1U))) return 4;
+  file_close(d.fd);
+  return 0;
+}
+
+static int commit_gpt(const char *device, struct GptDisk *d) {
+  (void)device;
+  const u32 entries_crc = crc32(gPrimary, (u64)d->primary.count * kEntrySize);
+  d->primary.entries_crc = entries_crc;
+  d->backup.entries_crc = entries_crc;
+  st32(gPrimaryHeader + 88, entries_crc);
+  st32(gBackupHeader + 88, entries_crc);
+  refresh_header_crc(gPrimaryHeader, d->primary.header_size);
+  refresh_header_crc(gBackupHeader, d->backup.header_size);
+  const u64 backup_entries_at = d->backup.entries_lba * d->block_size;
+  const u64 backup_header_at = d->backup.current_lba * d->block_size;
+  const u64 primary_entries_at = d->primary.entries_lba * d->block_size;
+  const u64 primary_header_at = d->primary.current_lba * d->block_size;
+  if (write_full(d->fd, gBackup, (u64)d->backup_blocks * d->block_size, backup_entries_at) ||
+      fsync_retry(d->fd) ||
+      write_full(d->fd, gBackupHeader, d->block_size, backup_header_at) ||
+      fsync_retry(d->fd) ||
+      write_full(d->fd, gPrimary, (u64)d->primary_blocks * d->block_size, primary_entries_at) ||
+      fsync_retry(d->fd) ||
+      write_full(d->fd, gPrimaryHeader, d->block_size, primary_header_at) ||
+      fsync_retry(d->fd)) return -1;
+  return 0;
+}
+
+static int mark_b_successful(const char *device, int activate) {
   struct GptDisk d;
   int rc = open_gpt(device, 1, &d);
   if (rc) {
@@ -354,64 +479,53 @@ static int mark_b_successful(const char *device) {
     return 2;
   }
 
-  const u64 off = (u64)d.boot_b * kEntrySize + 48;
-  const u64 old_attr = ld64(gPrimary + off);
-  const int was_success = (int)((old_attr >> 54) & 1U);
-  const int was_unbootable = (int)((old_attr >> 55) & 1U);
-  const int active = (int)((old_attr >> 50) & 1U);
-  const u64 priority = (old_attr >> 48) & 3U;
-
   print_status(&d);
-  if (!active || !priority) {
-    fail("slotctl: refusing to write: boot_b is not the active boot slot\n");
-    file_close(d.fd);
-    return 3;
+  const u64 b_off = (u64)d.boot_b * kEntrySize + 48;
+  const int was_unbootable = (int)((ld64(gPrimary + b_off) >> 55) & 1U);
+  if (activate) {
+    rc = activate_b_and_mark_successful(&d);
+    if (rc) {
+      fail("slotctl: refusing to activate B: GPT layout error rc=");
+      put_u64(2, (u64)(-rc));
+      fail("\n");
+      file_close(d.fd);
+      return 3;
+    }
+  } else {
+    const u64 old_attr = ld64(gPrimary + b_off);
+    const int was_success = (int)((old_attr >> 54) & 1U);
+    const int active = (int)((old_attr >> 50) & 1U);
+    const u64 priority = (old_attr >> 48) & 3U;
+    if (!active || !priority) {
+      fail("slotctl: refusing to write: boot_b is not the active boot slot\n");
+      file_close(d.fd);
+      return 3;
+    }
+    if (was_success && !was_unbootable) {
+      say("slotctl: boot_b is already marked successful; nothing written\n");
+      file_close(d.fd);
+      return 0;
+    }
+    const u64 new_attr = (old_attr & ~(1ULL << 55)) | (1ULL << 54);
+    st64(gPrimary + b_off, new_attr);
+    st64(gBackup + b_off, new_attr);
   }
-  if (was_success && !was_unbootable) {
-    say("slotctl: boot_b is already marked successful; nothing written\n");
-    file_close(d.fd);
-    return 0;
-  }
-
-  const u64 new_attr = (old_attr & ~(1ULL << 55)) | (1ULL << 54);
-  st64(gPrimary + off, new_attr);
-  st64(gBackup + off, new_attr);
-  const u32 new_entries_crc = crc32(gPrimary, (u64)d.primary.count * kEntrySize);
-  d.primary.entries_crc = new_entries_crc;
-  d.backup.entries_crc = new_entries_crc;
-  st32(gPrimaryHeader + 88, new_entries_crc);
-  st32(gBackupHeader + 88, new_entries_crc);
-  refresh_header_crc(gPrimaryHeader, d.primary.header_size);
-  refresh_header_crc(gBackupHeader, d.backup.header_size);
-
-  // Backup first, primary last: until the final primary header write the ABL
-  // still sees the old valid primary GPT if power is lost mid-operation.
-  const u64 backup_entries_at = d.backup.entries_lba * d.block_size;
-  const u64 backup_header_at = d.backup.current_lba * d.block_size;
-  const u64 primary_entries_at = d.primary.entries_lba * d.block_size;
-  const u64 primary_header_at = d.primary.current_lba * d.block_size;
-  if (write_full(d.fd, gBackup, (u64)d.backup_blocks * d.block_size, backup_entries_at) ||
-      fsync_retry(d.fd) ||
-      write_full(d.fd, gBackupHeader, d.block_size, backup_header_at) ||
-      fsync_retry(d.fd) ||
-      write_full(d.fd, gPrimary, (u64)d.primary_blocks * d.block_size, primary_entries_at) ||
-      fsync_retry(d.fd) ||
-      write_full(d.fd, gPrimaryHeader, d.block_size, primary_header_at) ||
-      fsync_retry(d.fd)) {
+  if (commit_gpt(device, &d)) {
     fail("slotctl: write failed\n");
     file_close(d.fd);
     return 4;
   }
   file_close(d.fd);
 
-  rc = verify_successful(device);
+  rc = verify_slot_state(device, activate);
   if (rc) {
     fail("slotctl: write verification failed rc=");
     put_u64(2, (u64)rc);
     fail("\n");
     return 5;
   }
-  say("slotctl: boot_b marked successful");
+  if (activate) say("slotctl: boot_b activated and marked successful");
+  else say("slotctl: boot_b marked successful");
   if (was_unbootable) say(" (unbootable bit cleared)");
   say("; primary and backup GPT verified\n");
   return 0;
@@ -419,12 +533,13 @@ static int mark_b_successful(const char *device) {
 
 int main(int argc, char **argv) {
   if (argc != 3) {
-    fail("usage: slotctl --status DEVICE | --mark-b-success DEVICE\n");
+    fail("usage: slotctl --status DEVICE | --mark-b-success DEVICE | --activate-b-success DEVICE\n");
     return 1;
   }
-  if (seq(argv[1], "--mark-b-success")) return mark_b_successful(argv[2]);
+  if (seq(argv[1], "--mark-b-success")) return mark_b_successful(argv[2], 0);
+  if (seq(argv[1], "--activate-b-success")) return mark_b_successful(argv[2], 1);
   if (!seq(argv[1], "--status")) {
-    fail("usage: slotctl --status DEVICE | --mark-b-success DEVICE\n");
+    fail("usage: slotctl --status DEVICE | --mark-b-success DEVICE | --activate-b-success DEVICE\n");
     return 1;
   }
   struct GptDisk d;

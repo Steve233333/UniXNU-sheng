@@ -27,11 +27,23 @@ it resets the counter to 7 and clears the successful bit.
 - updates the entry-array CRC and both header CRCs;
 - writes backup first and primary last, fsyncs, then reads back and verifies.
 
-`scripts/mark-sheng-slot-successful.py` boots the existing fastboot-only Linux
-reader in RAM, uploads the 9,144-byte helper over its USB serial shell, runs it
-against the UFS disk containing `partlabel=boot_b`, returns to Fastboot, and
-checks `slot-successful:b`, `slot-unbootable:b`, `slot-retry-count:b` and
-`current-slot` through Fastboot. Without `--write` it is read-only.
+`slotctl --activate-b-success DEVICE` also performs ABL's active-slot switch:
+it swaps the paired A/B partition type GUIDs, sets active bit 50 on every B
+partition and clears it on A, gives B priority 3 and retry 7, and sets B's
+success bit. `package/linux-log/ufs-bootlun.c` selects UFS boot LUN 2 (B)
+through `/dev/ufs-bsg0` and reads the attribute back; boot LUN 1 restores A.
+
+The original fastboot-only Linux reader did not bring up its USB gadget on
+this unit, so the working maintenance path uses the installed TWRP recovery
+on slot A instead. From TWRP (root ADB):
+
+1. Push and run `ufs-bootlun 2` to select boot LUN B.
+2. Run `slotctl --activate-b-success /dev/block/sde` (the disk containing
+   `/dev/block/by-name/boot_b` on this layout; boot_b is `/dev/block/sde44`).
+3. Verify `boot_a` is inactive/priority 2, `boot_b` is active/priority 3,
+   retry 7, success 1, unbootable 0, and `ufs-bootlun --get` is 2.
+4. `sync` and reboot. If GPT validation fails after boot LUN is changed, run
+   `ufs-bootlun 1` before retrying.
 
 Run it only after the image currently flashed in `boot_b` has actually booted
 macOS. Do not run it while only a temporary `fastboot boot` candidate has
@@ -55,6 +67,11 @@ again after validating that new stored image.
 
 Host fixture `package/linux-log/check-slotctl-host.py` passes. It covers
 primary/backup writes, CRC recalculation, clearing unbootable, preserving
-priority/active/retry, idempotency and refusal on inactive, corrupt or
-inconsistent GPTs. The static aarch64 ELF is 9,144 bytes. Hardware execution
-is pending until the tablet is next attached in Fastboot.
+priority/active/retry, active-slot GUID and bit switching, idempotency and
+refusal on inactive, corrupt or inconsistent GPTs.
+
+Observed on the tablet on 2026-12-22 from TWRP recovery (current slot A,
+`ufs-bootlun --get` = 1): after the write, read-back showed `boot_a` active 0
+priority 2, `boot_b` active 1 priority 3 retry 7 success 1 unbootable 0, UFS
+boot LUN 2, and matching primary/backup GPT CRCs. After reboot the tablet
+reached the installed macOS desktop without a cable or Fastboot return.
