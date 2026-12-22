@@ -184,6 +184,40 @@ table at `.rodata+0`. Decoding it gives the event dispatch:
 when that flag is set. The normal path copies `g_battmngr_noti+0x22` into
 the charger's `real_type` field.
 
+## Voter write protocol
+
+`write_voter_prop_id` in `qti_battery_charger.ko` builds a 28-byte PMIC-GLINK
+request. The disassembly fixes the layout:
+
+| Offset | Field |
+|---:|---|
+| 0 | owner `32778` |
+| 4 | type `1` (request) |
+| 8 | opcode `0x51` |
+| 12 | property ID `0xE5` |
+| 16 | value (µA for ICL) |
+| 20 | voter type (u8: `0` FCC, `1` FV, `2` ICL) |
+| 24 | write flag `1` |
+
+`xm_charger_icl_vote_callback` calls `write_voter_prop_id(2, value)`, so the
+stock AP-side ICL adjustment is the 28-byte voter request above, not the
+24-byte USB_SET property 5 request. The first diagnostic boot confirmed this
+distinction on hardware:
+
+```text
+charger: ... real=132 icl=1600 max=2700 ... fcc=2000 ...
+charger-probe: svid=0 pdo2=0 id=0 apdo=33 pps_ptf=0 fg_fast=0
+               vdm=0/0/0 power_max=33 pd_verified=0 fast=0 quick=0
+               pumps=1/1 bus=0/0 vbus=8462 vbat=4096 valid=3fffff err=0 to=0
+```
+
+The probe read every field without error, proving the ADSP service is alive
+and exposing the properties. The attachment is a pure HVDCP Class-B source
+with a 33 W reported maximum, no PD/PPS/MiPPS authentication, and both BQ2597x
+chips present but not delivering bus current. The earlier 24-byte USB_SET
+writes returned result 0 but left ICL at 1.6 A; `ShengBattmgr.c` now uses the
+28-byte `0x51/0xE5/voter=2` form for the HVDCP step-up path.
+
 ## Key symbols in xm_battmngr_init.ko
 
 - `xm_battmngr_probe`

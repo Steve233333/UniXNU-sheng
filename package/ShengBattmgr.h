@@ -39,6 +39,9 @@ extern "C" {
 #define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
 #define SHENG_BATTMGR_REQUEST_BYTES 24u
 #define SHENG_BATTMGR_ENABLE_BYTES 28u
+#define SHENG_BATTMGR_VOTER_BYTES 28u
+#define SHENG_BATTMGR_VOTER_PROP 0xe5u
+#define SHENG_BATTMGR_VOTER_ICL 2u
 #define SHENG_BATTMGR_CHARGE_LIMIT_MIN 60u
 #define SHENG_BATTMGR_CHARGE_LIMIT_MAX 95u
 #define SHENG_BATTMGR_CHARGE_LIMIT_HYST 2u
@@ -89,6 +92,7 @@ typedef struct {
     int32_t limit_port;
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
     uint8_t skip_icl_once;  /* discard decisions spanning a UCSI cable edge */
+    uint8_t limit_voter;    /* the in-flight limit write is the 28-byte voter form */
     uint32_t limit_baseline_ua; /* original HVDCP input limit for a reversible step-up */
     uint8_t limit_backoff;      /* stop after a refusal, timeout, sag or overtemperature */
     int32_t limit_result;
@@ -172,8 +176,8 @@ int sheng_battmgr_busy(const ShengBattmgr *b);
 uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES]);
 /* Starts a refresh cycle (no effect while one runs: it is remembered and runs after). slow: also the fields that hardly change. */
 void sheng_battmgr_refresh(ShengBattmgr *b, int slow);
-/* The next request: the latest keyboard state, charge-limit suspend write, a due input current limit, or the running cycle's next
- * field; 0 when nothing is to be sent now (one in flight, or nothing due). */
+/* The next request: the latest keyboard state, charge-limit suspend write, a due input current limit (24-byte USB_SET or
+ * 28-byte HVDCP voter write), or the running cycle's next field; 0 when nothing is to be sent now (one in flight, or nothing due). */
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES]);
 /* The owner's request timer ran out: the field is skipped (a limit set counts as tried). */
 void sheng_battmgr_timeout(ShengBattmgr *b);

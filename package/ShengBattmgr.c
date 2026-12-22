@@ -289,10 +289,25 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
     if (b->limit_due) {
+        if (b->limit_port == (int32_t)SHENG_BATTMGR_HVDCP_CLASS_B) {
+            /* Match xm_charger_icl_vote_callback -> write_voter_prop_id(2, value):
+             * owner 32778, type 1, opcode 0x51, prop 0xE5, value uA, voter 2, flag 1. */
+            header(out, SHENG_BATTMGR_OP_BOARD_SET);
+            put32(out + 12, SHENG_BATTMGR_VOTER_PROP);
+            put32(out + 16, b->limit_due);
+            put32(out + 20, SHENG_BATTMGR_VOTER_ICL);
+            put32(out + 24, 1u);
+            b->limit_voter = 1;
+            b->limit_in_flight = b->limit_due;
+            b->limit_due = 0;
+            b->limit_tries++;
+            return SHENG_BATTMGR_VOTER_BYTES;
+        }
         header(out, SHENG_BATTMGR_OP_USB_SET);
         put32(out + 12, 0);
         put32(out + 16, 5);  /* input current limit */
         put32(out + 20, b->limit_due);
+        b->limit_voter = 0;
         b->limit_in_flight = b->limit_due;
         b->limit_due = 0;
         b->limit_tries++;
@@ -581,6 +596,7 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
     if (b->limit_in_flight) {
         const uint32_t sent = b->limit_in_flight;
         b->limit_in_flight = 0;
+        b->limit_voter = 0;
         b->limit_result = -60;
         b->timeouts++;
         if (b->limit_port == (int32_t)SHENG_BATTMGR_HVDCP_CLASS_B) {
@@ -613,6 +629,16 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     if (opcode == SHENG_BATTMGR_OP_BOARD_SET) {
         if (length < 24) {b->ignored++; return BmIgnored;}
         const uint32_t prop = le32(data + 12);
+        if (prop == SHENG_BATTMGR_VOTER_PROP) {
+            if (!b->limit_voter) {b->ignored++; return BmIgnored;}
+            b->limit_result = (int32_t)le32(data + 20);
+            if (!b->limit_result) b->limit_sets++;
+            else if (b->limit_port == (int32_t)SHENG_BATTMGR_HVDCP_CLASS_B) b->limit_backoff = 1;
+            b->limit_voter = 0;
+            b->limit_in_flight = 0;
+            sheng_battmgr_refresh(b, 0);
+            return BmAnswer;
+        }
         if (prop == SHENG_BATTMGR_KEYBOARD_PLUGIN) {
             if (b->keyboard_in_flight < 0) {b->ignored++; return BmIgnored;}
             b->keyboard_result = (int32_t)le32(data + 20);
