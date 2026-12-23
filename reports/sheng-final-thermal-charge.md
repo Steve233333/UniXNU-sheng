@@ -117,11 +117,15 @@ Directory:
 
 ## Hardware status and safety boundary
 
-This image has not been booted or flashed. `boot_a`, `userdata`, GPT, and the
-existing Data seed were not modified. The current persistent `boot_b` was not
-replaced.
+This image was written to `boot_b` on 2026-12-23 at 17:29 CST after explicit
+user instruction. The active slot remained `b`; `boot_a`, `userdata`, GPT, and
+the existing Data seed were not modified. The device rebooted and left
+Fastboot. The device does not support `fastboot fetch`, so an online copy of
+the previous `boot_b` could not be extracted; the original recovery dump at
+`/Volumes/Untitled/sheng-recovery-dump-20261223/boot_b.img` remains preserved.
+Hardware charging validation of this newly written image is still pending.
 
-The next step is a temporary `fastboot boot` test:
+The next step is validation of the persistent `boot_b` image:
 
 1. Confirm auto-login as `Steve233` / `0000`.
 2. Confirm the old wake/power key behavior, Wi-Fi location, microphone, audio,
