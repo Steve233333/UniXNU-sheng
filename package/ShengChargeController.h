@@ -313,8 +313,11 @@ static inline void sheng_charge_controller_step(ShengChargeCellState *cellState,
         st->baseline_ua = (uint32_t)current;
 
     if (st->verify_pending && !out->icl_due) {
-        if (current > 0 && st->requested_ua &&
-            (uint32_t)current + 50000u >= st->requested_ua) {
+        const int32_t requested = (int32_t)st->requested_ua;
+        const uint8_t matches = requested > 0 &&
+            current >= requested - 50000 &&
+            current <= requested + 100000;
+        if (matches) {
             st->verify_pending = 0u;
             st->last_success_ms = in->now_ms;
             st->no_effect = 0u;
@@ -329,10 +332,12 @@ static inline void sheng_charge_controller_step(ShengChargeCellState *cellState,
         }
     }
 
-    if (hv && !out->icl_due && !st->request_pending && !st->verify_pending) {
+    if (hv && !in->icl_in_flight && !out->icl_due &&
+        !st->request_pending && !st->verify_pending) {
         const uint8_t vbusBad = vbus <= 0 || vbus < 7000 || vbus > 10000;
         if (st->hvdcp_backoff) {
-            if (st->baseline_ua && current > (int32_t)st->baseline_ua + 100000)
+            if (st->baseline_ua && current > (int32_t)st->baseline_ua + 100000 &&
+                st->no_effect < 2u)
                 sheng_charge_controller_queue_icl(st, out, 0x84, st->baseline_ua, in->now_ms);
         } else if (!allowBoost || vbusBad) {
             if (st->baseline_ua && current > (int32_t)st->baseline_ua + 100000) {
@@ -351,7 +356,7 @@ static inline void sheng_charge_controller_step(ShengChargeCellState *cellState,
                 sheng_charge_controller_queue_icl(st, out, 0x84, next, in->now_ms);
             }
         }
-    } else if (stdPort && !out->icl_due && !st->request_pending &&
+    } else if (stdPort && !in->icl_in_flight && !out->icl_due && !st->request_pending &&
                !st->verify_pending && !st->standard_requested) {
         const uint32_t want = route == SHENG_CHARGE_ROUTE_SDP ? in->sdp_limit_ua : 1500000u;
         if (want && current >= 0 && (uint32_t)current + 100000u < want &&

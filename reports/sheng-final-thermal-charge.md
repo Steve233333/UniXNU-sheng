@@ -32,7 +32,9 @@ controller the only owner of ADSP charging-envelope writes:
   PD/PD-DRP/PPS/MiPPS, uses the stock 16-step mitigation tables and 12.3 A
   PD-CP cap, performs HVDCP read-back-verified step-up, falls back to the
   captured baseline on VBUS sag or failed writes, and refuses to act on a stale
-  post-wake snapshot.
+  post-wake snapshot. A failed baseline downshift must land inside the requested
+  current window and is retried at most twice, preventing repeated 1.6 A voter
+  writes when firmware acknowledges a write without changing the read-back.
 - `ShengChargePump` supervises the stock ADSP BQ2597x path. The stock ADSP
   firmware owns the actual BQ2597x register sequence; the AP layer holds the
   macOS power assertion only while fresh pump current and voltage telemetry
@@ -49,7 +51,7 @@ dual-camera/UVC, DP, GPU, and Data layout are unchanged.
 ## Host validation
 
 - `SHENG_NO_SANITIZE=1 python3 scripts/check-charge-thermal-host.py`
-  - PASS, 85 charging architecture checks, C++17 header check, 22
+  - PASS, 112 charging architecture checks, C++17 header check, 22
     `ShengBattery.cpp` contract checks
 - `SHENG_NO_SANITIZE=1 python3 scripts/check-thermal-level-host.py`
   - PASS, stock tables, physical trips, service bridge, and macOS host suite
@@ -76,16 +78,16 @@ Directory:
   `boot-8gb-4k-final-thermal-charge.img`
   - bytes: 71,114,752
   - SHA-256:
-    `2bade57ac6effc710853ab5475cb45d24e68ca4b0b361309e2e1beb64619620a`
+    `69660be2c8d4d0bd66b7d17b34e8ba7225bfadfd941b67e651cf199bb0d135c9`
 - Prelinked kernel Mach-O:
   - SHA-256:
-    `7b84cfe2ec4e1b2ebf9c8a188adda762dbd11dd2f6fda8bcb1141dc39b9dd767`
+    `544423e4f194e72b2c9caa3c1725f041ddcc9353221e4aef00c3b53c2208af16`
 - Embedded payload kernel (entry probe + source-crypto seal):
   - SHA-256:
-    `ffc984b1762f8ca9e80239ac97ff894249d7990a392776ddc4119eba9de6d116`
+    `0b7af7e5c0111330a09841b4365fa310cba6201062a4f4fc1699e9251c9976f1`
 - Payload FAT image:
   - SHA-256:
-    `18717c6ee360bbdb9695418c595b286f847aa6526f5ade3a65feeda7bc9f647d`
+    `ddaca197ae70ce1332aa2314cbe0332a842a8448dc2fb24dc6fa7950d708450e`
 - Runtime addon:
   - SHA-256:
     `bd0fac51ab91f479ab43808bd184cfb2975a4c6c1ba23a742d8b9030ce491b39`

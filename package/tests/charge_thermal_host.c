@@ -445,6 +445,61 @@ static void test_routes_tables_and_pump_gate(void)
     CHECK(pout.active && !pout.verified_delivery && pump.pending_verification);
 }
 
+static void test_hvdcp_restore_does_not_loop(void)
+{
+    ShengChargeCellState cell;
+    ShengChargeControllerState ctrl;
+    ShengChargeControllerOutput out;
+    ShengChargeCellInput cellIn = normal_cell();
+    ShengChargeControllerInput in = hv_input();
+    sheng_charge_cell_init(&cell);
+    sheng_charge_controller_init(&ctrl);
+
+    /* Successful 1.6 A -> 2.0 A step. */
+    in.now_ms = 0;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.icl_due && out.icl_target_ua == 2000000u);
+    in.icl_sets = 1u;
+    in.icl_result = 0;
+    in.icl_result_valid = 1u;
+    in.icl_current_ua = 2000000;
+    in.now_ms = 1000u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(!out.icl_due && !ctrl.verify_pending);
+
+    /* A sag requests restoration to 1.6 A. */
+    in.vbus_mv = 6800;
+    in.now_ms = 6001u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.hvdcp_backoff && out.icl_due && out.icl_target_ua == 1600000u);
+
+    /* The firmware ACKs the write but still reports 2.0 A: that is not a
+     * successful downshift and must not be reclassified as "2.0 >= 1.6". */
+    in.icl_sets = 2u;
+    in.icl_current_ua = 2000000;
+    in.now_ms = 6500u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(ctrl.verify_pending);
+    in.now_ms = 11500u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(ctrl.no_effect == 1u && out.icl_due && out.icl_target_ua == 1600000u);
+
+    /* A second no-effect reply exhausts the retry budget and latches backoff. */
+    in.icl_sets = 3u;
+    in.now_ms = 12000u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(ctrl.verify_pending);
+    in.now_ms = 17000u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(ctrl.no_effect == 2u && ctrl.hvdcp_backoff && !out.icl_due);
+
+    for (unsigned i = 0; i < 20; ++i) {
+        in.now_ms += 1000u;
+        sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+        CHECK(!out.icl_due);
+    }
+}
+
 static void put32(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)v;
@@ -485,6 +540,7 @@ int main(void)
     test_safety_sensors_and_fallback();
     test_soc_voltage_full_and_cycles();
     test_routes_tables_and_pump_gate();
+    test_hvdcp_restore_does_not_loop();
     test_battmgr_low_level_input_limit();
     printf("PASS %u charging architecture checks\n", g_checks);
     return 0;
