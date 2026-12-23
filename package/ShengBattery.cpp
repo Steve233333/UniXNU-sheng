@@ -757,19 +757,22 @@ class ShengBattery : public IOPMPowerSource {
         sheng_battmgr_snapshot(&bm, &snap);
         const int batteryMw = snap.voltage_mv > 0 ? ShengChargeFlow::signedMw(snap.voltage_mv, snap.current_ma) : -1;
         int pumpMw = -1;
-        const uint32_t authPumpMask = (1u << ChargePump1Current) | (1u << ChargePump2Current) |
-                                      (1u << ChargePumpVoltage);
-        if ((auth.diagnostic_valid & authPumpMask) == authPumpMask) {
-            const int p1 = auth.diagnostic[ChargePump1Current];
-            const int p2 = auth.diagnostic[ChargePump2Current];
-            const int vbus = auth.diagnostic[ChargePumpVoltage];
-            if (p1 >= 0 && p2 >= 0 && vbus > 0 && p1 <= 20000 && p2 <= 20000)
-                pumpMw = ShengChargeFlow::signedMw(vbus, p1 + p2);
-        }
-        if (pumpMw < 0 && valid(BmHvPump1Bus) && valid(BmHvPump2Bus) && valid(BmHvBusMv)) {
+        /* The HVDCP board fields are refreshed every battery cycle. Prefer
+         * them over the one-shot authentication diagnostic snapshot, which can
+         * still contain 0/0 from before the pump started. */
+        if (valid(BmHvPump1Bus) && valid(BmHvPump2Bus) && valid(BmHvBusMv)) {
             const int p1 = bm.value[BmHvPump1Bus];
             const int p2 = bm.value[BmHvPump2Bus];
             const int vbus = bm.value[BmHvBusMv];
+            if (p1 >= 0 && p2 >= 0 && vbus > 0 && p1 <= 20000 && p2 <= 20000)
+                pumpMw = ShengChargeFlow::signedMw(vbus, p1 + p2);
+        }
+        const uint32_t authPumpMask = (1u << ChargePump1Current) | (1u << ChargePump2Current) |
+                                      (1u << ChargePumpVoltage);
+        if (pumpMw < 0 && (auth.diagnostic_valid & authPumpMask) == authPumpMask) {
+            const int p1 = auth.diagnostic[ChargePump1Current];
+            const int p2 = auth.diagnostic[ChargePump2Current];
+            const int vbus = auth.diagnostic[ChargePumpVoltage];
             if (p1 >= 0 && p2 >= 0 && vbus > 0 && p1 <= 20000 && p2 <= 20000)
                 pumpMw = ShengChargeFlow::signedMw(vbus, p1 + p2);
         }

@@ -51,6 +51,9 @@ controller the only owner of ADSP charging-envelope writes:
   releases the assertion; a new cable generation or route change clears the
   latch. Sleep releases the assertion, and wake requires a new ADSP cycle before
   writes resume.
+- `charge-flow pump_mw` and `charger-pumps` prefer the live HVDCP board
+  telemetry over the one-shot authentication diagnostic snapshot, so a pump
+  that started after authentication is reported with its real voltage/current.
 - The previous automatic `battery-thermal-bypass` second charging owner was
   removed. Only an explicit user charge limit still reaches `XM_PROP_SMART_CHG`.
 
@@ -90,16 +93,16 @@ Directory:
   `boot-8gb-4k-final-thermal-charge.img`
   - bytes: 71,114,752
   - SHA-256:
-    `6829468700f5743ca8ab1591d01601acf3c2f2294057f607df4fae06257efd63`
+    `07c392adc3cd90391702a73d1b1e8fc983d43b182ff87164f82e4a38f65a2328`
 - Prelinked kernel Mach-O:
   - SHA-256:
-    `5a9734121be7800c3df00be6465964edac842fcfc5ef767179262ade132d8836`
+    `abfbf8d1688f6742bbc40f27b5eed50f361219af40d1748db6cd9bf433edd97b`
 - Embedded payload kernel (entry probe + source-crypto seal):
   - SHA-256:
-    `529e20932ee5aadd03f0405f98ec803ea58e488dbe6b4d57832ee8047228a07d`
+    `57795788a7a8de5ffedd6fba3dd43d41c5abcc943962a2c673348eb49c941219`
 - Payload FAT image:
   - SHA-256:
-    `033892d097feb80f71e249b5cf5b9aecad1a390d08718a47dbe0f98c44a37524`
+    `27ee8b56307c8bc0b6ab9ae06307380a52af917d592d72061ad821fde8d2ef4d`
 - Runtime addon:
   - SHA-256:
     `bd0fac51ab91f479ab43808bd184cfb2975a4c6c1ba23a742d8b9030ce491b39`
@@ -117,13 +120,21 @@ Directory:
 
 ## Hardware status and safety boundary
 
-This image was written to `boot_b` on 2026-12-23 at 17:29 CST after explicit
-user instruction. The active slot remained `b`; `boot_a`, `userdata`, GPT, and
-the existing Data seed were not modified. The device rebooted and left
-Fastboot. The device does not support `fastboot fetch`, so an online copy of
-the previous `boot_b` could not be extracted; the original recovery dump at
+The charging-behavior image with SHA-256
+`6829468700f5743ca8ab1591d01601acf3c2f2294057f607df4fae06257efd63` was
+written to `boot_b` on 2026-12-23 at 17:29 CST after explicit user instruction.
+The active slot remained `b`; `boot_a`, `userdata`, GPT, and the existing Data
+seed were not modified. The device rebooted and left Fastboot. The device does
+not support `fastboot fetch`, so an online copy of the previous `boot_b` could
+not be extracted; the original recovery dump at
 `/Volumes/Untitled/sheng-recovery-dump-20261223/boot_b.img` remains preserved.
-Hardware charging validation of this newly written image is still pending.
+
+Hardware validation at 17:38:45 and 17:40:15 CST passed the charging target:
+`hvdcp cells=1/1`, `pumps=1/1`, live HVDCP bus 23.06 W then 22.11 W, battery
+net 16.27 W then 15.86 W, `fcc=12100/12100`, `reason=0`, `lvl=f0000`,
+`icl_sets_total=5/2` unchanged, and `charger-cell sets=3/5` unchanged. The
+diagnostic-only rebuild `07c392ad...` fixes the stale `pump_mw=0` display and
+has not yet been flashed.
 
 The next step is validation of the persistent `boot_b` image:
 

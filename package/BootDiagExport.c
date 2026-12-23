@@ -412,8 +412,13 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
     n = snprintf(text + at, sizeof text - at, f_pd,
                  a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[28], a[29], a[30], a[31]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    int p1ok = a[22], p2ok = a[23], p1 = a[24], p2 = a[25], pvbus = a[26], pvbat = a[27];
+    if (&native_hvdcp_stats && native_hvdcp_stats[0]) {
+        const volatile int32_t *h = native_hvdcp_stats;
+        p1ok = h[6]; p2ok = h[7]; p1 = h[8]; p2 = h[9]; pvbus = h[10]; pvbat = h[11];
+    }
     n = snprintf(text + at, sizeof text - at, f_pump,
-                 a[22], a[23], a[24], a[25], a[26], a[27]);
+                 p1ok, p2ok, p1, p2, pvbus, pvbat);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_charger_probe_stats) {
