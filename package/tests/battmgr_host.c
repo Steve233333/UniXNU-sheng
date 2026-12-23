@@ -347,65 +347,41 @@ int main(void)
     CHECK(sheng_battmgr_next(&b, request) == 24); sheng_battmgr_timeout(&b); run_cycle(&b);
     sheng_battmgr_snapshot(&b, &s); CHECK(s.external && s.charging);
 
-    /* A computer's standard port (SDP) at 100 mA: after the cycle the limit goes up to 900 mA, once; the next cycle reads it back. */
+    /* The battery manager is the transport only: cycles never synthesize an input vote. */
     sheng_battmgr_init(&b);
     usb[0] = 1; usb[1] = 5000000; usb[6] = 1; usb[7] = 1; usb[5] = 100000; usb_set_count = 0; usb_set_result = 0;
     sheng_battmgr_refresh(&b, 1);
-    CHECK(run_cycle(&b) == BmBaseFields && b.limit_due == 900000);
+    CHECK(run_cycle(&b) == BmBaseFields && !b.limit_due);
+    sheng_battmgr_set_input_limit(&b, 1, 900000u);
     CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_USB_SET && le32(request + 16) == 5);
     CHECK(le32(request + 20) == 900000 && sheng_battmgr_next(&b, reply) == 0);  /* one in flight */
     answer(request, reply);
     CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.limit_sets == 1 && !b.limit_result && b.cursor == 0);
     run_cycle(&b);
     CHECK(usb_set_count == 1 && b.value[BmUsbLimit] == 900000 && !b.limit_due);
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
-    CHECK(usb_set_count == 1);
-    /* A firmware that keeps a lower limit (its own current limiting) is asked three times per port type, no more. */
-    usb[5] = 500000; usb_set_result = 0;
-    for (unsigned i = 0; i < 6; ++i) {
-        sheng_battmgr_refresh(&b, 0);
-        run_cycle(&b);
-        usb[5] = 500000;
-        if (b.limit_due) {CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply); usb[5] = 500000; sheng_battmgr_receive(&b, reply, 24);}
-    }
-    CHECK(usb_set_count == 3 && b.limit_tries == 3);
-    /* A charging downstream port (CDP) asks for 1.5 A, tries counted afresh; a dedicated charger and an unset value ask for nothing. */
-    usb[7] = 3; usb[6] = 3;
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
-    CHECK(b.limit_due == 1500000 && b.limit_tries == 0);
-    /* a refused set and a timed-out one count as tries */
+    sheng_battmgr_set_input_limit(&b, 3, 1500000u);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 1500000u);
     usb_set_result = 7;
-    CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply);
-    CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.limit_result == 7 && b.limit_sets == 3);
-    run_cycle(&b);
-    CHECK(b.limit_due == 1500000 && sheng_battmgr_next(&b, request) == 24);
+    answer(request, reply);
+    CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.limit_result == 7 && !b.limit_backoff);
+    sheng_battmgr_set_input_limit(&b, 3, 1500000u);
+    CHECK(sheng_battmgr_next(&b, request) == 24);
     sheng_battmgr_timeout(&b);
-    CHECK(b.limit_result == -60 && !b.limit_in_flight && b.limit_tries == 2);
-    CHECK(sheng_battmgr_receive(&b, reply, 24) == BmIgnored);  /* an answer to a set nobody waits for */
-    usb[7] = 2; usb[6] = 2;
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
+    CHECK(b.limit_result == -60 && !b.limit_in_flight && !b.limit_due);
+    sheng_battmgr_set_input_limit(&b, 1, 900000u);
+    sheng_battmgr_set_input_limit(&b, 1, 0u);
     CHECK(!b.limit_due);
-    sheng_battmgr_init(&b);
-    b.sdp_limit_ua = 0;
-    usb[7] = 1; usb[6] = 1; usb[5] = 100000;
-    sheng_battmgr_refresh(&b, 1);
-    run_cycle(&b);
-    CHECK(!b.limit_due && sheng_battmgr_next(&b, request) == 0);
 
-    /* Observed A-to-C 120 W charger: HVDCP Class-B (real=0x84/DCP), 8.4 V, firmware 1.6 A limit and 2.7 A max.
-     * Step by 400 mA to at most 2.7 A, preserving the original 1.6 A baseline. */
+    /* HVDCP Class-B uses the serialized 28-byte voter transport. The policy
+     * state machine lives in ShengChargeController and is covered separately. */
     sheng_battmgr_init(&b);
     board_answers = 1; board[7] = 0x84;
     usb[0] = 1; usb[1] = 8403000; usb[3] = -1491000; usb[4] = 2700000; usb[5] = 1600000; usb[6] = 1; usb[7] = 2;
-    /* The real charge-thermal loop reports level 7/8 at normal battery temperatures. */
-    battery[0] = 1; battery[10] = 8; battery[11] = 15; battery[13] = 2950;
-    usb_set_result = 0; usb_set_count = 0; voter_set_count = 0; voter_set_result = 0;
+    voter_set_count = 0; voter_set_result = 0;
     sheng_battmgr_refresh(&b, 0);
     run_cycle(&b);
-    CHECK(b.limit_port == 0x84 && b.limit_baseline_ua == 1600000 && b.limit_due == 2000000);
+    CHECK(!b.limit_due);
+    sheng_battmgr_set_input_limit(&b, 0x84, 2000000u);
     CHECK(sheng_battmgr_next(&b, request) == SHENG_BATTMGR_VOTER_BYTES &&
           le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
           le32(request + 12) == SHENG_BATTMGR_VOTER_PROP &&
@@ -414,90 +390,15 @@ int main(void)
     answer(request, reply);
     CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.limit_sets == 1 && !b.limit_result &&
           voter_set_count == 1 && voter_set_value == 2000000 && voter_set_type == 2 && voter_set_flag == 1);
-    run_cycle(&b);
-    CHECK(b.limit_due == 2400000 && voter_set_count == 1);
-    CHECK(sheng_battmgr_next(&b, request) == SHENG_BATTMGR_VOTER_BYTES && le32(request + 16) == 2400000);
-    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
-    run_cycle(&b);
-    CHECK(b.limit_due == 2700000);
-    CHECK(sheng_battmgr_next(&b, request) == SHENG_BATTMGR_VOTER_BYTES && le32(request + 16) == 2700000);
-    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
-    run_cycle(&b);
-    CHECK(!b.limit_due && b.limit_sets == 3 && b.limit_tries == 3 && voter_set_count == 3 && usb_set_count == 0);
-
-    /* Reaching the reported thermal maximum after a raise requests the saved baseline once and stops further raises. */
-    battery[10] = 15;
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
-    CHECK(b.limit_due == 1600000 && b.limit_backoff);
-    CHECK(sheng_battmgr_next(&b, request) == SHENG_BATTMGR_VOTER_BYTES && le32(request + 16) == 1600000);
-    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
-    run_cycle(&b);
-    battery[10] = 8;
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
-    CHECK(!b.limit_due && b.limit_backoff && voter_set_count == 4);
-
-    /* Overtemperature after a raise also requests the saved baseline once. */
-    sheng_battmgr_init(&b);
-    usb[0] = 1; usb[1] = 8403000; usb[3] = -1491000; usb[4] = 2700000; usb[5] = 1600000; usb[6] = 1; usb[7] = 2;
-    battery[0] = 1; battery[10] = 8; battery[11] = 15; battery[13] = 2950; usb_set_result = 0; usb_set_count = 0;
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
-    CHECK(sheng_battmgr_next(&b, request) == SHENG_BATTMGR_VOTER_BYTES && le32(request + 16) == 2000000);
-    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
-    run_cycle(&b);
-    CHECK(sheng_battmgr_next(&b, request) == SHENG_BATTMGR_VOTER_BYTES && le32(request + 16) == 2400000);
-    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
-    battery[13] = 4600;
-    run_cycle(&b);
-    CHECK(b.limit_due == 1600000 && b.limit_backoff);
-
-    /* Bus sag below 7 V after a step-up also backs off to the captured baseline. */
-    sheng_battmgr_init(&b);
-    usb[0] = 1; usb[1] = 8403000; usb[3] = -1491000; usb[4] = 2700000; usb[5] = 1600000; usb[6] = 1; usb[7] = 2;
-    battery[0] = 1; battery[10] = 0; battery[13] = 2950; usb_set_result = 0; usb_set_count = 0;
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
-    CHECK(sheng_battmgr_next(&b, request) == SHENG_BATTMGR_VOTER_BYTES && le32(request + 16) == 2000000);
-    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
-    run_cycle(&b);
-    CHECK(sheng_battmgr_next(&b, request) == SHENG_BATTMGR_VOTER_BYTES && le32(request + 16) == 2400000);
-    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
-    usb[1] = 6800000;
-    run_cycle(&b);
-    CHECK(b.limit_due == 1600000 && b.limit_backoff);
-
-    /* A missing temperature reading, invalid max, refusal or timeout never escalates. */
-    sheng_battmgr_init(&b);
-    usb[0] = 1; usb[1] = 8403000; usb[3] = -1491000; usb[4] = 2700000; usb[5] = 1600000; usb[6] = 1; usb[7] = 2;
-    battery[0] = 1; battery[10] = 0; battery[13] = 2950; usb_set_result = 0; failing_battery = 13;
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
-    CHECK(!b.limit_due);
-    failing_battery = 0xffffffffu;
-    usb[4] = 1500000;
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
-    CHECK(!b.limit_due);
-    usb[4] = 2700000; usb[5] = 1600000; voter_set_result = 7; voter_set_count = 0;
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
-    CHECK(b.limit_due == 2000000);
-    CHECK(sheng_battmgr_next(&b, request) == SHENG_BATTMGR_VOTER_BYTES && le32(request + 16) == 2000000);
+    sheng_battmgr_set_input_limit(&b, 0x84, 2400000u);
+    CHECK(sheng_battmgr_next(&b, request) == SHENG_BATTMGR_VOTER_BYTES && le32(request + 16) == 2400000u);
+    voter_set_result = 7;
     answer(request, reply);
-    CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.limit_result == 7 && b.limit_backoff && voter_set_count == 1);
-    run_cycle(&b);
-    CHECK(!b.limit_due);
-
-    sheng_battmgr_init(&b);
-    usb[0] = 1; usb[1] = 8403000; usb[3] = -1491000; usb[4] = 2700000; usb[5] = 1600000; usb[6] = 1; usb[7] = 2;
-    battery[0] = 1; battery[10] = 0; battery[13] = 2950; voter_set_result = 0;
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
-    CHECK(sheng_battmgr_next(&b, request) == SHENG_BATTMGR_VOTER_BYTES && le32(request + 16) == 2000000);
+    CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.limit_result == 7 && !b.limit_backoff);
+    sheng_battmgr_set_input_limit(&b, 0x84, 2700000u);
+    CHECK(sheng_battmgr_next(&b, request) == SHENG_BATTMGR_VOTER_BYTES && le32(request + 16) == 2700000u);
     sheng_battmgr_timeout(&b);
-    CHECK(b.limit_result == -60 && b.limit_backoff && b.limit_due == 1600000);
+    CHECK(b.limit_result == -60 && !b.limit_in_flight && !b.limit_due);
 
     /* A 28-byte opcode-0x51 voter reply is the stock success shape; do not
      * mistake its vote-type echo at offset 20 for an error code. */
@@ -936,53 +837,18 @@ int main(void)
         board_answers = 0;
     }
 
-    /* Reject mixed reports, elevated bus voltage and pending pre-refresh votes. */
+    /* Firmware notifications drop an unsent vote; an explicit zero clears it locally. */
     {
-        board_answers = 1;
-        usb_set_count = 0;
-        usb_set_result = 0;
-        usb[0] = 1; usb[4] = 500000; usb[5] = 500000;
-        usb[6] = 1; usb[7] = 6; board[0x07] = 1; /* adap=PD, real_type=SDP */
         sheng_battmgr_init(&b);
-        b.sdp_limit_ua = 900000u;
-        sheng_battmgr_refresh(&b, 0);
-        run_cycle(&b);
-        CHECK(sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0);
-
-        usb[1] = 5000000; usb[6] = 1; usb[7] = 1; board[0x07] = 3;
-        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
-        CHECK(!b.limit_due && sheng_battmgr_next(&b, request) == 0);
-        usb[6] = 3; usb[7] = 3; usb[1] = 8500000;
-        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
-        CHECK(!b.limit_due && sheng_battmgr_next(&b, request) == 0);
-        usb[1] = 5000000;
-        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
-        CHECK(b.limit_due == 1500000u);
+        sheng_battmgr_set_input_limit(&b, 3, 1500000u);
         memset(reply, 0, sizeof reply);
         put32(reply, SHENG_BATTMGR_OWNER);
         put32(reply + 8, SHENG_BATTMGR_OP_NOTIFICATION);
         CHECK(sheng_battmgr_receive(&b, reply, 12) == BmNotified);
         CHECK(!b.limit_due);
-        usb[1] = 8400000; usb[6] = 1; usb[7] = 2; board[0x07] = 132;
-        run_cycle(&b);
-        CHECK(!b.limit_due && sheng_battmgr_next(&b, request) == 0);
-        usb[1] = 5000000; usb[6] = 3; usb[7] = 3; board[0x07] = 3;
-        sheng_battmgr_refresh(&b, 0);
-        run_cycle(&b);
-        CHECK(sheng_battmgr_next(&b, request) == 24);
-        answer(request, reply);
-        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
-        CHECK(usb_set_count == 1 && usb_set[5] == 1500000u);
-        run_cycle(&b); /* read back after OP_USB_SET(5) */
-
-        usb_set_count = 0;
-        usb[5] = 500000;
-        usb[6] = 1; usb[7] = 1; board[0x07] = 6; /* adap=SDP, real_type=PD -> skip */
-        sheng_battmgr_refresh(&b, 0);
-        run_cycle(&b);
-        CHECK(sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0);
-        board[0x07] = 0;
-        board_answers = 0;
+        sheng_battmgr_set_input_limit(&b, 3, 1500000u);
+        sheng_battmgr_set_input_limit(&b, 3, 0u);
+        CHECK(!b.limit_due);
     }
 
     printf("PASS battery manager: %u checks\n", checks);

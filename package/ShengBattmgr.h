@@ -171,6 +171,9 @@ uint32_t sheng_battmgr_thermal_level_max(const ShengBattmgr *b);
 void sheng_battmgr_set_thermal_level(ShengBattmgr *b, int level);
 /* Queue ADSP BATT_CONSTANT_CURRENT (prop 12): 0 unmanaged, else clamped to 300000..22000000 uA. */
 void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua);
+/* Queue the already-decided input current limit through USB_SET (port 1/3) or
+ * the HVDCP 28-byte voter form (port 0x84). The charge controller is the only caller. */
+void sheng_battmgr_set_input_limit(ShengBattmgr *b, int32_t port, uint32_t limit_ua);
 /* Non-zero while any request (read or write) is awaiting an ADSP reply. */
 int sheng_battmgr_busy(const ShengBattmgr *b);
 /* The notification enable request (sent once the channel is up). */

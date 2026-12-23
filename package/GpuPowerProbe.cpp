@@ -2552,6 +2552,7 @@ extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
+extern volatile uint32_t sheng_thermal_gpu_max_level __attribute__((weak_import));
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
 void sheng_gpu_note_display_wait(void);
 }
@@ -2819,6 +2820,13 @@ void gpuDcvsThread(void *, wait_result_t) {
         const bool brightSaveOn = (&sheng_bright_save != nullptr &&
             __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE) != 0u);
         sheng_gpu_dcvs_apply_bright_save(&cfg, powerMode, panelOff, activeGpuRender, brightSaveOn);
+        if (&sheng_thermal_gpu_max_level) {
+            uint32_t cap = __atomic_load_n(&sheng_thermal_gpu_max_level, __ATOMIC_ACQUIRE);
+            if (cap && cap < cfg.max_level) {
+                cfg.max_level = cap < cfg.floor ? cfg.floor : cap;
+                if (cfg.active_floor > cfg.max_level) cfg.active_floor = cfg.max_level;
+            }
+        }
         gDcvsDisplayWake = cfg.display_wake;
         if (active) {
             idleSince = t;

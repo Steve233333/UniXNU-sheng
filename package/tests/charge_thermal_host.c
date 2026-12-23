@@ -1,24 +1,20 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Host ASan/UBSan test suite for:
- *   - ShengAdc5Gen3.h (SPMI Arbiter v7 mock, EE ownership, PERPH_TYPE, immediate conversion, fault
- *     recovery, EOC clear, SCALE_HW_CALIB_THERM_100K_PU_PM7 adcmap7_100k resistance->temp LUT).
- *   - ShengChargeThermal.h (official Xiaomi sheng VIRTUAL-SENSOR, glitch filter, fallback,
- *     [MONITOR-BAT] 12-step hysteresis, [SIC-BAT] incremental PID across NORMAL / CHG-ONLY / TGAME,
- *     JEITA pack safety backstop, USB-C NTC safety backstop, disconnect reset).
- *   - ShengBattmgr.c OP_BATTERY_SET (0x31) prop 10 (BATT_CHG_CTRL_LIM) & prop 12 (BATT_CONSTANT_CURRENT)
- *     framing, retries, timeouts, max clamping, and coexistence with XM_PROP_SMART_CHG (0x70).
- *   - ThermalPolicy.h sheng_battery_thermal_bypass_step_v2 (virtual skin >= 44 C / batt >= 45 C). */
+/* Host tests for the decoupled sheng charging architecture:
+ *   ShengChargeCell       - stock DTBO JEITA/SoC/voltage envelope and absolute NTC guards
+ *   ShengChargeController - route classification, xm_charger tables, HVDCP ICL state machine
+ *   ShengChargePump       - fresh-observation and assertion gating
+ *   ShengBattmgr          - low-level voter/USB_SET queueing without a second policy owner */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "../ShengAdc5Gen3.h"
 #include "../ShengBattmgr.h"
-#include "../ShengChargeThermal.h"
-#include "../ThermalPolicy.h"
+#include "../ShengChargeCell.h"
+#include "../ShengChargeController.h"
+#include "../ShengChargePump.h"
 
-static unsigned g_checks = 0;
+static unsigned g_checks;
 #define CHECK(expr) do { \
     ++g_checks; \
     if (!(expr)) { \
@@ -27,447 +23,469 @@ static unsigned g_checks = 0;
     } \
 } while (0)
 
-/* ---- Mock SPMI Arbiter v7 + PMK8550 ADC5_GEN3 SDAM 0x9000 ---- */
-typedef struct {
-    uint32_t core[0x3000 / 4];
-    uint32_t cnfg[0x4000 / 4];
-    uint32_t obs_ch[0x20 / 4];
-    uint32_t wr_ch[0x1000 / 4];
-    uint8_t sdam[256];
-    uint16_t chan_code[8][256]; /* [sid][chan] -> raw 14-bit code */
-    int inject_fault;
-    int inject_hs_timeout;
-    int inject_eoc_timeout;
-    uint32_t conv_count;
-    uint32_t clear_count;
-    uint32_t err_clear_count;
-} MockAdc5;
-
-static MockAdc5 g_mock;
-
-static uint16_t temp_r_to_adc7(int64_t r_ohm) {
-    /* Inverse of resistance = code * 100000 / (16384 - code) => code = r * 16384 / (r + 100000). */
-    return (uint16_t)((r_ohm * (int64_t)SHENG_ADC5_RATIO_MAX_ADC7 + (r_ohm + SHENG_ADC5_R_PU_100K) / 2) /
-                      (r_ohm + SHENG_ADC5_R_PU_100K));
+static ShengChargeCellInput normal_cell(void)
+{
+    ShengChargeCellInput in = {};
+    in.flags = SHENG_CC_IN_BATT_TEMP | SHENG_CC_IN_USB_TEMP |
+               SHENG_CC_IN_QUIET | SHENG_CC_IN_CHARGER0 |
+               SHENG_CC_IN_VOLTAGE | SHENG_CC_IN_SOC | SHENG_CC_IN_CYCLES;
+    in.battery_mc = 30500;
+    in.usb_mc = 41000;
+    in.quiet_mc = 35100;
+    in.charger0_mc = 44100;
+    in.battery_mv = 3850;
+    in.current_ma = 500;
+    in.soc_pct = 50;
+    in.cycles = 120;
+    return in;
 }
 
-static void mock_reset(uint32_t apid, uint8_t owner) {
-    memset(&g_mock, 0, sizeof g_mock);
-    g_mock.core[0] = 0x70010000u; /* v7 */
-    g_mock.core[BR_FEATURES / 4] = 512u;
-    g_mock.core[(BR_APID_MAP + 4u * apid) / 4u] = ((uint32_t)SHENG_ADC5_PPID << 8) | 1u;
-    g_mock.cnfg[(BR_CNFG_OWNER + 4u * apid) / 4u] = owner;
-    g_mock.sdam[SHENG_ADC5_REG_PERPH_TYPE] = SHENG_ADC5_PERPH_TYPE_SDAM;
-    g_mock.sdam[SHENG_ADC5_REG_HS] = SHENG_ADC5_HS_READY;
-    g_mock.sdam[SHENG_ADC5_REG_CONV_REQ] = 0u;
-    g_mock.obs_ch[BR_STATUS / 4] = BR_STATUS_DONE;
-    g_mock.wr_ch[BR_STATUS / 4] = BR_STATUS_DONE;
-}
-
-/* Drive mock SDAM state machine in-band via a thin register-access shim that mirrors hardware. */
-static void mock_step_write(uint8_t reg, uint8_t val) {
-    g_mock.sdam[reg] = val;
-    if (reg == SHENG_ADC5_REG_CONV_REQ && (val & SHENG_ADC5_CONV_REQ_REQ)) {
-        const uint8_t pch = g_mock.sdam[SHENG_ADC5_REG_PERPH_CH];
-        if (pch & SHENG_ADC5_CHAN_CONV_REQ) {
-            /* Conversion requested */
-            g_mock.conv_count++;
-            if (g_mock.inject_fault) {
-                g_mock.sdam[SHENG_ADC5_REG_STATUS1] = SHENG_ADC5_STATUS1_CONV_FAULT;
-                g_mock.sdam[SHENG_ADC5_REG_EOC_STS] = 0u;
-            } else if (!g_mock.inject_eoc_timeout) {
-                const uint8_t sid = g_mock.sdam[SHENG_ADC5_REG_SID] & 7u;
-                const uint8_t ch = g_mock.sdam[SHENG_ADC5_REG_CH_SEL_CTL];
-                const uint16_t code = g_mock.chan_code[sid][ch];
-                g_mock.sdam[SHENG_ADC5_REG_CH0_DATA0] = (uint8_t)(code & 0xffu);
-                g_mock.sdam[SHENG_ADC5_REG_CH0_DATA1] = (uint8_t)(code >> 8);
-                g_mock.sdam[SHENG_ADC5_REG_EOC_STS] = SHENG_ADC5_EOC_CHAN_0;
-                g_mock.sdam[SHENG_ADC5_REG_STATUS1] = SHENG_ADC5_STATUS1_EOC;
-            }
-            g_mock.sdam[SHENG_ADC5_REG_CONV_REQ] = 0u;
-        } else {
-            /* Status clear doorbell */
-            if (g_mock.sdam[SHENG_ADC5_REG_EOC_CLR] & SHENG_ADC5_EOC_CHAN_0) {
-                g_mock.sdam[SHENG_ADC5_REG_EOC_STS] &= (uint8_t)~SHENG_ADC5_EOC_CHAN_0;
-                g_mock.sdam[SHENG_ADC5_REG_EOC_CLR] = 0u;
-                g_mock.clear_count++;
-            }
-            if (g_mock.sdam[SHENG_ADC5_REG_CONV_ERR_CLR] & SHENG_ADC5_CONV_ERR_CLR_REQ) {
-                g_mock.sdam[SHENG_ADC5_REG_STATUS1] &= (uint8_t)~SHENG_ADC5_STATUS1_CONV_FAULT;
-                g_mock.sdam[SHENG_ADC5_REG_CONV_ERR_CLR] = 0u;
-                g_mock.err_clear_count++;
-            }
-            g_mock.sdam[SHENG_ADC5_REG_CONV_REQ] = 0u;
-        }
-    }
-}
-
-/* Helper that exercises the exact protocol sequence using mock SDAM while verifying sheng_adc5_find
- * and sheng_adc5_code_to_temp_mc directly against the real register helpers. */
-static void test_adc5_find_and_scale(void) {
-    struct br_arbiter arb = { g_mock.core, g_mock.cnfg, 0u };
-    struct sheng_adc5_found f = {};
-
-    /* Unsupported version rejected */
-    mock_reset(42u, 0u);
-    g_mock.core[0] = 0x50000000u;
-    CHECK(sheng_adc5_find(&arb, &f) == 1);
-
-    /* Wrong EE owner (e.g. EE 2 = ADSP) fails closed */
-    mock_reset(42u, 2u);
-    CHECK(sheng_adc5_find(&arb, &f) == 4 && f.apid == 42 && f.owner == 2);
-
-    /* Unmapped PPID rejected */
-    mock_reset(42u, 0u);
-    g_mock.core[(BR_APID_MAP + 4u * 42u) / 4u] = 0u;
-    CHECK(sheng_adc5_find(&arb, &f) == 3);
-
-    /* Valid EE 0 ownership accepted */
-    mock_reset(73u, 0u);
-    CHECK(sheng_adc5_find(&arb, &f) == 0 && f.apid == 73 && f.owner == 0);
-
-    /* Invalid ADC codes rejected */
-    int32_t mc = 0;
-    CHECK(sheng_adc5_code_to_temp_mc(SHENG_ADC5_USR_DATA_CHECK, &mc) != 0);
-    CHECK(sheng_adc5_code_to_temp_mc(SHENG_ADC5_RATIO_MAX_ADC7, &mc) != 0);
-    CHECK(sheng_adc5_code_to_temp_mc(0xffffu, &mc) != 0);
-
-    /* Exact LUT points: 0 C (R=355598 -> 0), 25 C (R=100000 -> code=8192 -> 25600),
-     * 40 C (R=50681 -> 40960), 45 C (R=40897 -> 46080), 100 C (R=5412 -> 102400). */
-    CHECK(sheng_adc5_code_to_temp_mc(8192u, &mc) == 0 && mc == 25600);
-    CHECK(sheng_adc5_code_to_temp_mc(temp_r_to_adc7(355598), &mc) == 0 && mc >= -100 && mc <= 100);
-    CHECK(sheng_adc5_code_to_temp_mc(temp_r_to_adc7(50681), &mc) == 0 && mc >= 40850 && mc <= 41070);
-    CHECK(sheng_adc5_code_to_temp_mc(temp_r_to_adc7(40897), &mc) == 0 && mc >= 45950 && mc <= 46200);
-    CHECK(sheng_adc5_code_to_temp_mc(temp_r_to_adc7(5412), &mc) == 0 && mc >= 102000 && mc <= 102800);
-
-    /* Monotonicity across full valid thermistor range (code 500..15500: higher code -> higher R -> lower temp). */
-    int32_t prev = 200000;
-    for (uint16_t code = 500u; code <= 15500u; code = (uint16_t)(code + 250u)) {
-        CHECK(sheng_adc5_code_to_temp_mc(code, &mc) == 0);
-        CHECK(mc <= prev);
-        prev = mc;
-    }
-
-    /* Probe checks PERPH_TYPE == 0x2e (fail-closed on wrong type). */
-    mock_reset(73u, 0u);
-    struct sheng_adc5_dev dev = { g_mock.obs_ch, g_mock.wr_ch, 73, 0, 0u, 0u };
-    g_mock.obs_ch[BR_RDATA0 / 4] = 0x11u; /* wrong PERPH_TYPE */
-    CHECK(sheng_adc5_probe(&dev) == -19 && dev.ready == 0u && dev.perph_type == 0x11u);
-    g_mock.obs_ch[BR_RDATA0 / 4] = SHENG_ADC5_PERPH_TYPE_SDAM;
-    CHECK(sheng_adc5_probe(&dev) == 0 && dev.ready == 1u && dev.perph_type == SHENG_ADC5_PERPH_TYPE_SDAM);
-
-    /* Verify register helper writes & mock state machine round-trip. */
-    mock_step_write(SHENG_ADC5_REG_SID, SHENG_ADC5_QUIET_SID);
-    mock_step_write(SHENG_ADC5_REG_PERPH_CH, SHENG_ADC5_CHAN_CONV_REQ);
-    mock_step_write(SHENG_ADC5_REG_CH_SEL_CTL, SHENG_ADC5_QUIET_CH);
-    g_mock.chan_code[SHENG_ADC5_QUIET_SID][SHENG_ADC5_QUIET_CH] = 8192u;
-    mock_step_write(SHENG_ADC5_REG_CONV_REQ, SHENG_ADC5_CONV_REQ_REQ);
-    CHECK(g_mock.conv_count == 1u && (g_mock.sdam[SHENG_ADC5_REG_EOC_STS] & SHENG_ADC5_EOC_CHAN_0));
-    const uint16_t rd = (uint16_t)((uint16_t)g_mock.sdam[SHENG_ADC5_REG_CH0_DATA1] << 8 |
-                                   g_mock.sdam[SHENG_ADC5_REG_CH0_DATA0]);
-    CHECK(rd == 8192u);
-    mock_step_write(SHENG_ADC5_REG_EOC_CLR, SHENG_ADC5_EOC_CHAN_0);
-    mock_step_write(SHENG_ADC5_REG_PERPH_CH, 0u);
-    mock_step_write(SHENG_ADC5_REG_CONV_REQ, SHENG_ADC5_CONV_REQ_REQ);
-    CHECK(g_mock.clear_count == 1u && g_mock.sdam[SHENG_ADC5_REG_EOC_STS] == 0u);
-}
-
-static void test_virtual_sensor_and_glitch_filter(void) {
-    /* Verify official sheng VIRTUAL-SENSOR formula:
-     * (373*batt + 1000*quiet + 66*chg0 - 716*wifi + 248*cpu) / 1000 + 865. */
-    ShengCtInput in = {};
-    in.battery_mc = 40000;
-    in.quiet_mc = 38000;
-    in.charger0_mc = 44000;
-    in.wifi_mc = 36000;
-    in.cpu_mc = 42000;
-    in.board_valid = 1u;
-    in.external = 1u;
-    in.dt_ms = 2000u;
-    in.max_level = 15u;
-
-    uint8_t fb = 99u;
-    const int32_t expected = (int32_t)((373ll * 40000 + 1000ll * 38000 + 66ll * 44000 - 716ll * 36000 + 248ll * 42000) / 1000ll + 865ll);
-    CHECK(expected == 41329);
-    CHECK(sheng_ct_virtual_raw_mc(&in, &fb) == expected && fb == 0u);
-
-    /* Fallback to battery_mc when board thermistors are unavailable. */
-    in.board_valid = 0u;
-    CHECK(sheng_ct_virtual_raw_mc(&in, &fb) == 40000 && fb == 1u);
-
-    /* 10 C glitch filter: rejects 1st & 2nd >= 10001 mC jump, accepts 3rd consecutive sample. */
-    ShengChargeThermal st;
-    ShengCtOutput out;
-    sheng_ct_init(&st);
-    in.battery_mc = 35000;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.virtual_mc == 35000 && st.glitch_streak == 0u);
-
-    in.battery_mc = 46000; /* +11 C spike -> skipped (1) */
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.virtual_mc == 35000 && st.glitch_streak == 1u);
-
-    in.battery_mc = 46000; /* +11 C spike -> skipped (2) */
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.virtual_mc == 35000 && st.glitch_streak == 2u);
-
-    in.battery_mc = 46000; /* 3rd consecutive reading accepted */
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.virtual_mc == 46000 && st.glitch_streak == 0u);
-}
-
-static void test_monitor_bat_all_12_steps(void) {
-    /* Walk through all 12 official [MONITOR-BAT] steps in NORMAL profile (screen ON),
-     * then verify hysteresis on cooldown and 0 in CHG-ONLY & TGAME profiles. */
-    const int32_t expected_lvl[12] = { 3, 7, 7, 8, 9, 10, 10, 11, 13, 14, 14, 15 };
-    ShengChargeThermal st;
-    ShengCtInput in = {};
-    ShengCtOutput out = {};
-    sheng_ct_init(&st);
-    in.external = 1u;
-    in.dt_ms = 2000u;
-    in.max_level = 15u;
-
-    /* Below 33 C -> level 0 */
-    in.battery_mc = 32000;
-    sheng_ct_step(&st, &in, &out);
+static void test_cell_ignores_system_heat(void)
+{
+    ShengChargeCellState st;
+    ShengChargeCellOutput out;
+    ShengChargeCellInput in = normal_cell();
+    sheng_charge_cell_init(&st);
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.temp_region == SHENG_CC_REGION_NORMAL);
+    CHECK(out.fcc_ua == 12100000u);
     CHECK(out.thermal_level == 0u);
+    CHECK(out.allow_fast == 1u);
+    CHECK(out.allow_pump == 1u);
+    CHECK(out.allow_input_boost == 1u);
+    CHECK((out.reason_mask & (SHENG_CC_REASON_SKIN_WARM | SHENG_CC_REASON_SKIN_HOT)) == 0u);
 
-    /* Ramp up through every exact trigger threshold (steps < 10 C so glitch filter never fires). */
-    for (unsigned i = 0; i < SHENG_CT_MONITOR_LEVELS; ++i) {
-        in.battery_mc = kShengCtMonitorBat[i].trig_mc;
-        sheng_ct_step(&st, &in, &out);
-        CHECK((int32_t)out.thermal_level == expected_lvl[i]);
-    }
+    /* The day-time sample that falsely derated charging: battery 30.5 C,
+     * quiet 35.1 C, charger0 44.1 C, and no CPU/Wi-Fi input at all. */
+    in.quiet_mc = 35100;
+    in.charger0_mc = 44100;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.fcc_ua == 12100000u && out.allow_pump && out.thermal_level == 0u);
 
-    /* Hysteresis check: 44.8 C stays at level 15 (clr is 44.5 C), 44.5 C drops to level 14. */
-    in.battery_mc = 44800;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.thermal_level == 15u);
-    in.battery_mc = 44500;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.thermal_level == 14u);
+    /* Even near the absolute skin guard, a normal cell temperature remains
+     * eligible until the guard actually crosses its 55 C threshold. */
+    in.quiet_mc = 54900;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.allow_pump && out.thermal_level == 0u && out.fcc_ua == 12100000u);
 
-    /* Cool below 31 C -> level returns to 0. */
-    const int32_t cool_steps[] = { 41000, 37000, 33000, 31000 };
-    for (unsigned i = 0; i < 4u; ++i) {
-        in.battery_mc = cool_steps[i];
-        sheng_ct_step(&st, &in, &out);
-    }
-    CHECK(out.thermal_level == 0u);
+    in.quiet_mc = 55000;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(!out.allow_pump && out.thermal_level == 7u && out.fcc_ua == 4920000u);
+    CHECK(out.reason_mask & SHENG_CC_REASON_SKIN_WARM);
 
-    /* CHG-ONLY (screen OFF) yields level = 0 even at 44 C (target % 100 == 0). */
-    in.panel_off = 1u;
-    in.battery_mc = 38000;
-    sheng_ct_step(&st, &in, &out);
-    in.battery_mc = 44000;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.profile == SHENG_CT_PROFILE_CHG_ONLY && out.thermal_level == 0u);
+    in.quiet_mc = 60000;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(!out.allow_fast && !out.allow_pump && out.thermal_level == 15u && out.fcc_ua == 300000u);
+
+    in.quiet_mc = 50000;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.allow_fast && out.allow_pump && out.thermal_level == 0u && out.fcc_ua == 12100000u);
 }
 
-static void test_sic_bat_pid_all_profiles_and_jeita(void) {
-    /* 1. NORMAL profile: verify exact incremental PID math and high-temp caps (44/45/45.5 C -> 1000/500/300 mA). */
-    ShengChargeThermal st;
-    ShengCtInput in = {};
-    ShengCtOutput out = {};
-    sheng_ct_init(&st);
-    in.external = 1u;
-    in.dt_ms = 2000u;
-    in.max_level = 15u;
+static ShengChargeCellOutput cell_at(int32_t mc)
+{
+    ShengChargeCellState st;
+    ShengChargeCellOutput out;
+    ShengChargeCellInput in = normal_cell();
+    in.battery_mc = mc;
+    sheng_charge_cell_init(&st);
+    sheng_charge_cell_step(&st, &in, &out);
+    return out;
+}
 
-    /* At 34 C (tier 1): ks=0, ki=0 -> 22000 mA. */
-    in.battery_mc = 34000;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.fcc_ua == 22000000u);
+static void test_stock_jeita_and_hysteresis(void)
+{
+    CHECK(cell_at(-10001).fcc_ua == 300000u && cell_at(-10001).safety_fallback);
+    CHECK(cell_at(-5000).fcc_ua == 984000u);
+    CHECK(cell_at(0).fcc_ua == 984000u);
+    CHECK(cell_at(1000).fcc_ua == 1968000u);
+    CHECK(cell_at(5000).fcc_ua == 1968000u);
+    CHECK(cell_at(5001).fcc_ua == 4920000u);
+    CHECK(cell_at(10000).fcc_ua == 4920000u);
+    CHECK(cell_at(10001).fcc_ua == 7872000u);
+    CHECK(cell_at(15000).fcc_ua == 7872000u);
+    CHECK(cell_at(15001).fcc_ua == 12100000u && cell_at(15001).allow_pump);
+    CHECK(cell_at(47900).fcc_ua == 12100000u && cell_at(47900).allow_pump);
+    CHECK(cell_at(48000).fcc_ua == 4920000u && !cell_at(48000).allow_pump);
+    CHECK(cell_at(58000).fcc_ua == 4920000u && !cell_at(58000).allow_pump);
+    CHECK(cell_at(58001).fcc_ua == 300000u && !cell_at(58001).allow_fast);
 
-    /* Step to 37 C (tier 2, target=36000, ks=10650000, ki=670000, [7300..22000] mA):
-     * hist = [37000, 34000, 34000] => Ek = -1000, Ek_1 = +2000 => Ek - Ek_1 = -3000
-     * delta = (-3000 * 10650000 + -1000 * 670000) / 1000 = -32,620,000 uA -> clamps to 7300 mA! */
-    in.battery_mc = 37000;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(st.sic_fcc_ua == 7300000u && out.fcc_ua == 7300000u && out.write_due == 1u);
+    ShengChargeCellState st;
+    ShengChargeCellOutput out;
+    ShengChargeCellInput in = normal_cell();
+    sheng_charge_cell_init(&st);
+    in.battery_mc = 48100;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.temp_region == SHENG_CC_REGION_WARM);
+    in.battery_mc = 46500; /* inside 2 C cooling hysteresis */
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.temp_region == SHENG_CC_REGION_WARM);
+    in.battery_mc = 45900;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.temp_region == SHENG_CC_REGION_NORMAL && out.allow_pump);
+}
 
-    /* Cool gently to 35.5 C (still in tier 2 since clr=34500, target=36000):
-     * hist = [35500, 37000, 34000] => Ek = +500, Ek_1 = -1000 => Ek - Ek_1 = +1500
-     * delta = (1500 * 10650000 + 500 * 670000) / 1000 = +16,310,000 uA -> 7300 + 16310 = 23610 -> clamps to 22000 mA! */
-    in.battery_mc = 35500;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(st.sic_fcc_ua == 22000000u && out.fcc_ua == 22000000u);
+static void test_safety_sensors_and_fallback(void)
+{
+    ShengChargeCellState st;
+    ShengChargeCellOutput out;
+    ShengChargeCellInput in = normal_cell();
+    sheng_charge_cell_init(&st);
+    sheng_charge_cell_step(&st, &in, &out);
 
-    /* Hot ramp: 44 C -> 1000 mA, 45 C -> 500 mA, 45.5 C -> 300 mA. */
-    in.battery_mc = 40500; sheng_ct_step(&st, &in, &out);
-    CHECK(out.fcc_ua <= 10000000u && out.fcc_ua >= 4000000u);
-    in.battery_mc = 44000; sheng_ct_step(&st, &in, &out);
+    in.usb_mc = 55000;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(!out.allow_pump && out.thermal_level == 7u && out.fcc_ua == 4920000u);
+    in.usb_mc = 60000;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(!out.allow_fast && out.thermal_level == 15u && out.fcc_ua == 300000u);
+    in.usb_mc = 50000;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.allow_fast && out.allow_pump && out.thermal_level == 0u);
+
+    in.charger0_mc = 60000;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(!out.allow_pump && out.thermal_level == 7u && out.fcc_ua == 4920000u);
+    in.charger0_mc = 65000;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(!out.allow_fast && out.thermal_level == 15u);
+    in.charger0_mc = 55000;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.allow_pump && out.thermal_level == 0u);
+
+    sheng_charge_cell_init(&st);
+    in = normal_cell();
+    in.flags &= ~SHENG_CC_IN_USB_TEMP;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(!out.allow_pump && out.thermal_level == 7u && out.reason_mask & SHENG_CC_REASON_USB_MISSING);
+
+    sheng_charge_cell_init(&st);
+    in = normal_cell();
+    in.flags &= ~SHENG_CC_IN_BATT_TEMP;
+    in.battery_mc = SHENG_CC_TEMP_NONE;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(!out.allow_fast && !out.allow_pump && out.thermal_level == 15u &&
+          out.fcc_ua == 500000u && out.safety_fallback);
+
+    sheng_charge_cell_init(&st);
+    in = normal_cell();
+    in.flags &= ~(SHENG_CC_IN_SOC | SHENG_CC_IN_VOLTAGE);
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.fcc_ua == 500000u && !out.allow_pump && out.safety_fallback);
+}
+
+static void test_soc_voltage_full_and_cycles(void)
+{
+    ShengChargeCellState st;
+    ShengChargeCellOutput out;
+    ShengChargeCellInput in = normal_cell();
+    sheng_charge_cell_init(&st);
+    in.soc_pct = 90;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.fcc_ua == 2000000u && !out.allow_pump);
+    in = normal_cell();
+    in.soc_pct = 95;
+    sheng_charge_cell_step(&st, &in, &out);
     CHECK(out.fcc_ua == 1000000u);
-    in.battery_mc = 45000; sheng_ct_step(&st, &in, &out);
+    in = normal_cell();
+    in.soc_pct = 98;
+    sheng_charge_cell_step(&st, &in, &out);
     CHECK(out.fcc_ua == 500000u);
-    in.battery_mc = 45500; sheng_ct_step(&st, &in, &out);
+
+    sheng_charge_cell_init(&st);
+    in = normal_cell();
+    in.battery_mv = 4400;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.fcc_ua == 3000000u);
+    in.battery_mv = 4440;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.fcc_ua == 1000000u);
+    in.battery_mv = 4480;
+    sheng_charge_cell_step(&st, &in, &out);
     CHECK(out.fcc_ua == 300000u);
 
-    /* Disconnect resets to level = 0 and FCC = 22 A with write_due = 1, second disconnect is no-op. */
-    in.external = 0u;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.write_due == 1u && out.thermal_level == 0u && out.fcc_ua == SHENG_CT_FCC_DEFAULT_UA);
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.write_due == 0u);
+    sheng_charge_cell_init(&st);
+    in = normal_cell();
+    in.flags |= SHENG_CC_IN_FULL;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.fcc_ua == 300000u && !out.allow_fast);
+    in.flags &= ~SHENG_CC_IN_FULL;
+    in.soc_pct = 99;
+    in.battery_mv = 4350;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.fcc_ua == 300000u);
+    in.soc_pct = 85;
+    in.battery_mv = 4200;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.fcc_ua == 12100000u && out.allow_fast);
 
-    /* 2. CHG-ONLY profile (screen OFF): 33.5 C -> 18000 mA, 40.5 C -> 3600 mA. */
-    in.external = 1u;
-    in.panel_off = 1u;
-    in.battery_mc = 33500;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.profile == SHENG_CT_PROFILE_CHG_ONLY && out.fcc_ua == 18000000u && out.thermal_level == 0u);
-    in.battery_mc = 40500;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.fcc_ua == 3600000u && out.thermal_level == 0u);
-
-    /* 3. TGAME profile: requires 30 s sustained gpu_busy_pm >= 450 with screen ON. */
-    sheng_ct_init(&st);
-    in.panel_off = 0u;
-    in.battery_mc = 41500;
-    in.gpu_busy_pm = 700u;
-    for (unsigned t = 0; t < 14u; ++t) {
-        sheng_ct_step(&st, &in, &out);
-        CHECK(out.profile == SHENG_CT_PROFILE_NORMAL);
-    }
-    sheng_ct_step(&st, &in, &out); /* 15 * 2000 ms = 30000 ms -> enters TGAME */
-    CHECK(out.profile == SHENG_CT_PROFILE_TGAME && out.thermal_level == 0u);
-    CHECK(out.fcc_ua <= 4000000u && out.fcc_ua >= 2500000u); /* TGAME tier 6 [2500..4000] mA */
-
-    /* 4. Pack JEITA backstop overrides cool virtual skin if raw battery >= 45 / 46 / 47 C. */
-    sheng_ct_init(&st);
-    in.gpu_busy_pm = 0u;
-    in.board_valid = 1u;
-    in.battery_mc = 45000;
-    in.quiet_mc = 30000; in.cpu_mc = 30000; in.wifi_mc = 40000; in.charger0_mc = 30000;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.virtual_mc < 35000); /* virtual skin is cool */
-    CHECK(out.jeita_tier == 1u && out.fcc_ua <= 1000000u && out.thermal_level >= 14u);
-
-    in.battery_mc = 46000;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.jeita_tier == 2u && out.fcc_ua <= 500000u && out.thermal_level == 15u);
-
-    in.battery_mc = 47000;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.jeita_tier == 3u && out.fcc_ua == 300000u && out.thermal_level == 15u);
-
-    /* Hysteresis: 44.0 C holds tier 1 (clr=43.5 C), 43.4 C clears JEITA backstop. */
-    in.battery_mc = 44000;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.jeita_tier == 1u && out.fcc_ua <= 1000000u);
-    in.battery_mc = 43400;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.jeita_tier == 0u);
-
-    /* 5. USB connector NTC >= 60 C caps FCC <= 1000 mA until <= 55 C. */
-    in.battery_mc = 30000;
-    in.usb_valid = 1u;
-    in.usb_mc = 60500;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.usb_hot == 1u && out.fcc_ua <= 1000000u);
-    in.usb_mc = 56000;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.usb_hot == 1u && out.fcc_ua <= 1000000u);
-    in.usb_mc = 55000;
-    sheng_ct_step(&st, &in, &out);
-    CHECK(out.usb_hot == 0u && out.fcc_ua == 22000000u);
+    in = normal_cell();
+    in.cycles = 401;
+    sheng_charge_cell_init(&st);
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.fv_mv == 4460u);
+    in.cycles = 801;
+    sheng_charge_cell_init(&st);
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.fv_mv == 4440u);
 }
 
-static uint32_t le32_u(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-static void put32_u(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+static ShengChargeControllerInput hv_input(void)
+{
+    ShengChargeControllerInput in = {};
+    in.flags = SHENG_CHARGE_FACT_USB_ONLINE | SHENG_CHARGE_FACT_CHARGING |
+               SHENG_CHARGE_FACT_PUMP_KNOWN | SHENG_CHARGE_FACT_PUMP1_OK |
+               SHENG_CHARGE_FACT_PUMP2_OK | SHENG_CHARGE_FACT_ICL_KNOWN |
+               SHENG_CHARGE_FACT_ICL_MAX_KNOWN | SHENG_CHARGE_FACT_VBUS_KNOWN |
+               SHENG_CHARGE_FACT_FRESH;
+    in.usb_adapter = 2;
+    in.usb_real_type = 0x84;
+    in.icl_current_ua = 1600000;
+    in.icl_max_ua = 2700000;
+    in.vbus_mv = 8400;
+    in.pump_bus_current_ma = 2078;
+    in.pump_bus_known = 1;
+    in.sdp_limit_ua = 900000;
+    return in;
 }
 
-static void test_battmgr_op_battery_set(void) {
+static void test_routes_tables_and_pump_gate(void)
+{
+    ShengChargeCellState cell;
+    ShengChargeControllerState ctrl;
+    ShengChargeControllerOutput out;
+    ShengChargeCellInput cellIn = normal_cell();
+    ShengChargeControllerInput in = hv_input();
+    sheng_charge_cell_init(&cell);
+    sheng_charge_controller_init(&ctrl);
+    in.now_ms = 0;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.route == SHENG_CHARGE_ROUTE_HVDCP);
+    CHECK(out.control_flags == (SHENG_CHARGE_CONTROL_FRESH | SHENG_CHARGE_CONTROL_WRITE));
+    CHECK(out.cell_fcc_ua == 12100000u && out.protocol_fcc_ua == 12300000u);
+    CHECK(out.fcc_ua == 12100000u && out.allow_pump && out.pump_verified);
+    CHECK(out.icl_due && out.icl_port == 0x84 && out.icl_target_ua == 2000000u);
+
+    in.icl_in_flight = 1u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(!out.icl_due);
+
+    in.icl_in_flight = 0u;
+    in.icl_sets = 1u;
+    in.icl_result = 0;
+    in.icl_result_valid = 1u;
+    in.icl_current_ua = 2000000;
+    in.now_ms = 1000u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(!out.icl_due && ctrl.last_success_ms == 1000u && ctrl.no_effect == 0u);
+
+    in.now_ms = 6000u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.icl_due && out.icl_target_ua == 2400000u);
+
+    in.icl_sets = 2u;
+    in.icl_current_ua = 2400000;
+    in.now_ms = 6500u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    in.now_ms = 11500u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.icl_due && out.icl_target_ua == 2700000u);
+
+    in.icl_sets = 3u;
+    in.icl_current_ua = 2700000;
+    in.now_ms = 12000u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    in.now_ms = 17000u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(!out.icl_due);
+
+    /* A VBUS sag after a raise returns to the captured host baseline. */
+    in.vbus_mv = 6800;
+    in.now_ms = 22000u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.hvdcp_backoff && out.icl_due && out.icl_target_ua == 1600000u);
+
+    /* Two verified unanswered raises latch backoff instead of hammering the charger. */
+    sheng_charge_cell_init(&cell);
+    sheng_charge_controller_init(&ctrl);
+    in = hv_input();
+    in.now_ms = 100u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.icl_due && out.icl_target_ua == 2000000u);
+    in.icl_sets = 1u;
+    in.now_ms = 1000u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    in.now_ms = 6001u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(ctrl.no_effect == 1u && out.hvdcp_no_effect == 1u && out.icl_due);
+    in.icl_sets = 2u;
+    in.now_ms = 7000u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    in.now_ms = 12001u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(ctrl.no_effect == 2u && ctrl.hvdcp_backoff && out.hvdcp_backoff && !out.icl_due);
+
+    /* No raw cell temperature disables input boost and final FCC. */
+    sheng_charge_cell_init(&cell);
+    sheng_charge_controller_init(&ctrl);
+    cellIn = normal_cell();
+    cellIn.flags &= ~SHENG_CC_IN_BATT_TEMP;
+    cellIn.battery_mc = SHENG_CC_TEMP_NONE;
+    in = hv_input();
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(!out.allow_input_boost && !out.icl_due && out.fcc_ua == 300000u);
+
+    /* Per-route stock tables. */
+    sheng_charge_cell_init(&cell);
+    sheng_charge_controller_init(&ctrl);
+    cellIn = normal_cell();
+    in = hv_input();
+    in.usb_adapter = 6;
+    in.usb_real_type = 0;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.route == SHENG_CHARGE_ROUTE_PD && out.fcc_ua == 6000000u && out.allow_pump);
+
+    sheng_charge_controller_init(&ctrl);
+    in = hv_input();
+    in.usb_adapter = 8;
+    in.usb_real_type = 8;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.route == SHENG_CHARGE_ROUTE_PPS && out.allow_pump && out.pump_verified);
+
+    sheng_charge_controller_init(&ctrl);
+    in.flags |= SHENG_CHARGE_FACT_AUTH_VERIFIED;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.route == SHENG_CHARGE_ROUTE_MIPPS && out.allow_pump);
+
+    sheng_charge_controller_init(&ctrl);
+    in = hv_input();
+    in.usb_adapter = 2;
+    in.usb_real_type = 0;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.route == SHENG_CHARGE_ROUTE_DCP && out.fcc_ua == 3000000u && !out.allow_pump);
+
+    sheng_charge_controller_init(&ctrl);
+    in = hv_input();
+    in.usb_adapter = 1;
+    in.usb_real_type = 0;
+    in.icl_current_ua = 100000;
+    in.icl_max_ua = 900000;
+    in.vbus_mv = 5000;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.route == SHENG_CHARGE_ROUTE_SDP && out.icl_due &&
+          out.icl_port == 1 && out.icl_target_ua == 900000u && !out.allow_pump);
+
+    /* A stale post-wake snapshot must not produce any firmware write. */
+    sheng_charge_cell_init(&cell);
+    sheng_charge_controller_init(&ctrl);
+    in = hv_input();
+    in.flags &= ~SHENG_CHARGE_FACT_FRESH;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.control_flags == 0u && !out.allow_fast && !out.allow_pump &&
+          !out.icl_due && (out.reason_mask & SHENG_CC_REASON_STALE_OBSERVATION));
+
+    /* A pump that never reports measured delivery gets a safe fixed-path cap. */
+    sheng_charge_cell_init(&cell);
+    sheng_charge_controller_init(&ctrl);
+    in = hv_input();
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.icl_due && out.icl_target_ua == 2000000u && ctrl.baseline_ua == 1600000u);
+    in.icl_in_flight = 0u;
+    in.icl_sets = 1u;
+    in.icl_result = 0;
+    in.icl_result_valid = 1u;
+    in.icl_current_ua = 2000000;
+    in.now_ms = 1000u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    in.now_ms = 6000u;
+    in.flags |= SHENG_CHARGE_FACT_PUMP_UNVERIFIED;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(!out.allow_pump && !out.allow_fast && !out.allow_input_boost &&
+          out.thermal_level >= 7u && out.fcc_ua <= 4920000u &&
+          out.hvdcp_backoff && out.icl_due && out.icl_target_ua == 1600000u &&
+          (out.reason_mask & SHENG_CC_REASON_PUMP_UNVERIFIED));
+
+    /* The pump policy requires a fresh observation and releases on deep sleep. */
+    ShengChargePumpState pump;
+    ShengChargePumpInput pin = {};
+    ShengChargePumpOutput pout = {};
+    sheng_charge_pump_init(&pump);
+    pin.external = pin.online = pin.charging = pin.controller_allow = 1u;
+    pin.driver_usable = pin.high_power_route = 1u;
+    pin.fresh = 0u;
+    pin.pump_bus_known = 1u;
+    pin.pump_bus_current_ma = 0u;
+    pin.pump_bus_voltage_known = 1u;
+    pin.pump_bus_voltage_mv = 8600u;
+    pin.now_ms = 1000u;
+    sheng_charge_pump_step(&pump, &pin, &pout);
+    CHECK(!pout.active && pout.blocked_by_freshness && !pout.request_cpu_assertion);
+    pin.fresh = 1u;
+    sheng_charge_pump_step(&pump, &pin, &pout);
+    CHECK(pout.active && pout.request_cpu_assertion && !pout.verified_delivery &&
+          pump.pending_verification);
+    pin.now_ms = 16000u;
+    sheng_charge_pump_step(&pump, &pin, &pout);
+    CHECK(pump.verification_failed && pump.verification_failures == 1u &&
+          pout.blocked_by_verification && !pout.active && !pout.request_cpu_assertion);
+    pin.pump_bus_current_ma = 2100u;
+    pin.now_ms = 100000u;
+    sheng_charge_pump_step(&pump, &pin, &pout);
+    CHECK(pump.verification_failed && pout.blocked_by_verification && !pout.active);
+    pin.now_ms = 136000u;
+    sheng_charge_pump_step(&pump, &pin, &pout);
+    CHECK(!pump.verification_failed && pout.active && pout.request_cpu_assertion &&
+          pout.verified_delivery);
+    pin.deep_sleep = 1u;
+    sheng_charge_pump_step(&pump, &pin, &pout);
+    CHECK(!pout.active && pout.blocked_by_sleep && !pout.request_cpu_assertion);
+    pin.deep_sleep = 0u;
+    pin.pump_bus_current_ma = 20u;
+    sheng_charge_pump_step(&pump, &pin, &pout);
+    CHECK(pout.active && !pout.verified_delivery && pump.pending_verification);
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static void test_battmgr_low_level_input_limit(void)
+{
     ShengBattmgr b;
-    uint8_t req[SHENG_BATTMGR_REQUEST_BYTES];
-    uint8_t resp[24];
+    uint8_t req[SHENG_BATTMGR_VOTER_BYTES] = {};
+    uint8_t reply[SHENG_BATTMGR_VOTER_BYTES] = {};
     sheng_battmgr_init(&b);
+    sheng_battmgr_set_input_limit(&b, 0x84, 2000000u);
+    CHECK(sheng_battmgr_next(&b, req) == SHENG_BATTMGR_VOTER_BYTES);
+    put32(reply, SHENG_BATTMGR_OWNER);
+    put32(reply + 4, SHENG_BATTMGR_TYPE_REQUEST);
+    put32(reply + 8, SHENG_BATTMGR_OP_BOARD_SET);
+    put32(reply + 12, SHENG_BATTMGR_VOTER_PROP);
+    put32(reply + 16, 2000000u);
+    put32(reply + 20, SHENG_BATTMGR_VOTER_ICL);
+    put32(reply + 24, 1u);
+    CHECK(sheng_battmgr_receive(&b, reply, sizeof reply) == BmAnswer);
+    CHECK(b.limit_sets == 1u && b.limit_result == 0 && !b.limit_backoff);
 
-    /* Default thermal_level_max is 15; if ADSP reports 12, clamps to 12. */
-    CHECK(sheng_battmgr_thermal_level_max(&b) == 15u);
-    b.valid |= UINT64_C(1) << BmThermalLevelMax;
-    b.value[BmThermalLevelMax] = 12;
-    CHECK(sheng_battmgr_thermal_level_max(&b) == 12u);
-
-    /* Queue thermal level 15 -> clamped to 12, and FCC 100000 uA -> clamped to 300000 uA. */
-    sheng_battmgr_set_thermal_level(&b, 15);
-    sheng_battmgr_set_fcc_ua(&b, 100000u);
-    CHECK(b.thermal_wanted == 12 && b.fcc_wanted == SHENG_BATTMGR_FCC_MIN_UA);
-
-    /* First next() emits OP_BATTERY_SET (0x31) prop 10 = 12. */
-    CHECK(sheng_battmgr_next(&b, req) == 24u);
-    CHECK(le32_u(req) == SHENG_BATTMGR_OWNER && le32_u(req + 4) == SHENG_BATTMGR_TYPE_REQUEST &&
-          le32_u(req + 8) == SHENG_BATTMGR_OP_BATTERY_SET && le32_u(req + 12) == 0u &&
-          le32_u(req + 16) == SHENG_BATTMGR_PROP_THERMAL_LEVEL && le32_u(req + 20) == 12u);
-    CHECK(sheng_battmgr_busy(&b) != 0 && sheng_battmgr_next(&b, req) == 0u);
-
-    /* ACK prop 10. */
-    put32_u(resp, SHENG_BATTMGR_OWNER);
-    put32_u(resp + 4, SHENG_BATTMGR_TYPE_REQUEST);
-    put32_u(resp + 8, SHENG_BATTMGR_OP_BATTERY_SET);
-    put32_u(resp + 12, SHENG_BATTMGR_PROP_THERMAL_LEVEL);
-    put32_u(resp + 16, 12u);
-    put32_u(resp + 20, 0u);
-    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
-    CHECK(b.thermal_acked == 12 && b.thermal_sets == 1u && b.thermal_in_flight == -1);
-
-    /* Next emits OP_BATTERY_SET (0x31) prop 12 = 300000 uA. */
-    CHECK(sheng_battmgr_next(&b, req) == 24u);
-    CHECK(le32_u(req + 8) == SHENG_BATTMGR_OP_BATTERY_SET &&
-          le32_u(req + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT &&
-          le32_u(req + 20) == SHENG_BATTMGR_FCC_MIN_UA);
-
-    /* Timeout retries up to 3 times, then stops until new value or refresh. */
+    sheng_battmgr_init(&b);
+    sheng_battmgr_set_input_limit(&b, 1, 900000u);
+    CHECK(sheng_battmgr_next(&b, req) == SHENG_BATTMGR_REQUEST_BYTES);
     sheng_battmgr_timeout(&b);
-    CHECK(b.fcc_in_flight == 0u && b.fcc_result == -60 && b.timeouts == 1u);
-    CHECK(sheng_battmgr_next(&b, req) == 24u); sheng_battmgr_timeout(&b);
-    CHECK(sheng_battmgr_next(&b, req) == 24u); sheng_battmgr_timeout(&b);
-    CHECK(b.fcc_tries == 3u && sheng_battmgr_next(&b, req) == 0u);
-
-    /* New FCC value resets tries and succeeds cleanly on ACK. */
-    sheng_battmgr_set_fcc_ua(&b, 5000000u);
-    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 20) == 5000000u);
-    put32_u(resp + 12, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
-    put32_u(resp + 16, 5000000u);
-    put32_u(resp + 20, 0u);
-    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
-    CHECK(b.fcc_acked == 5000000u && b.fcc_sets == 1u && sheng_battmgr_next(&b, req) == 0u);
+    CHECK(b.limit_result == -60 && b.limit_due == 0u);
 }
 
-static void test_thermal_bypass_v2(void) {
-    ShengBatteryThermalBypass st = {};
-    /* Below 60% SoC: never engages XM_PROP_SMART_CHG (firmware bounds are 60..95%). */
-    CHECK(sheng_battery_thermal_bypass_step_v2(&st, 1, 0u, 1, 55, 65000, 46000, 45000, 1000u) == 0u);
-    CHECK(sheng_battery_thermal_bypass_step_v2(&st, 1, 0u, 1, 55, 65000, 46000, 45000, 40000u) == 0u);
-
-    /* At 70% SoC, cool SoC (60 C), hot virtual skin (44.2 C) for 30 s -> engages 60% bypass. */
-    CHECK(sheng_battery_thermal_bypass_step_v2(&st, 1, 0u, 1, 70, 60000, 42000, 44200, 10000u) == 0u);
-    CHECK(sheng_battery_thermal_bypass_step_v2(&st, 1, 0u, 1, 70, 60000, 42000, 44200, 39999u) == 0u);
-    CHECK(sheng_battery_thermal_bypass_step_v2(&st, 1, 0u, 1, 70, 60000, 42000, 44200, 40000u) == 60u);
-
-    /* Hysteresis: 41.5 C skin stays bypassed; 39.5 C skin + 40.5 C batt exits cleanly. */
-    CHECK(sheng_battery_thermal_bypass_step_v2(&st, 1, 0u, 1, 70, 60000, 40500, 41500, 50000u) == 60u);
-    CHECK(sheng_battery_thermal_bypass_step_v2(&st, 1, 0u, 1, 70, 60000, 40500, 39500, 55000u) == 0u);
-
-    /* Raw battery >= 45 C (even when virtual skin is THERMAL_NONE) engages after 30 s. */
-    CHECK(sheng_battery_thermal_bypass_step_v2(&st, 1, 0u, 1, 80, 55000, 45200, THERMAL_NONE, 100000u) == 0u);
-    CHECK(sheng_battery_thermal_bypass_step_v2(&st, 1, 0u, 1, 80, 55000, 45200, THERMAL_NONE, 130000u) == 60u);
-    /* Manual user limit always takes precedence and clears automatic bypass state. */
-    CHECK(sheng_battery_thermal_bypass_step_v2(&st, 1, 80u, 1, 80, 55000, 45200, THERMAL_NONE, 135000u) == 80u);
-    CHECK(st.active == 0u && st.hot_pending == 0u);
-}
-
-int main(void) {
-    test_adc5_find_and_scale();
-    test_virtual_sensor_and_glitch_filter();
-    test_monitor_bat_all_12_steps();
-    test_sic_bat_pid_all_profiles_and_jeita();
-    test_battmgr_op_battery_set();
-    test_thermal_bypass_v2();
-    printf("PASS %u charge-thermal checks\n", g_checks);
+int main(void)
+{
+    test_cell_ignores_system_heat();
+    test_stock_jeita_and_hysteresis();
+    test_safety_sensors_and_fallback();
+    test_soc_voltage_full_and_cycles();
+    test_routes_tables_and_pump_gate();
+    test_battmgr_low_level_input_limit();
+    printf("PASS %u charging architecture checks\n", g_checks);
     return 0;
 }

@@ -431,12 +431,10 @@ static inline uint32_t sheng_battery_thermal_bypass_step(
     return st->active ? 60u : 0u;
 }
 
-/* Extended automatic PMIC thermal charging-bypass policy (via XM_PROP_SMART_CHG 0x70).
- * Keeps manual user_limit_pct precedence and existing SoC >= 80 C + batt >= 40 C gaming protection,
- * while also engaging hardware bypass (when SoC >= 60%) on sustained charging heat:
- *   virtual_skin_mc >= 44.0 C OR batt_temp_mc >= 45.0 C for >= 30 s.
- * Exits with hysteresis when SoC < 58% or all active thermal triggers have cooled below exit bounds
- * (SoC < 70 C or batt < 36 C, virtual_skin < 40 C, and batt < 41 C). */
+/* Cell-only automatic PMIC bypass policy (via XM_PROP_SMART_CHG 0x70).
+ * The system CPU/GPU and synthetic skin sensors cannot suspend charging. Only
+ * sustained raw battery-pack heating (>=45 C for 30 s, at SoC >=60%) engages
+ * the 60% bypass, and it clears below 41 C or below 58% SoC. */
 static inline uint32_t sheng_battery_thermal_bypass_step_v2(
     ShengBatteryThermalBypass *st,
     int enabled,
@@ -448,6 +446,8 @@ static inline uint32_t sheng_battery_thermal_bypass_step_v2(
     int32_t virtual_skin_mc,
     uint64_t now_ms)
 {
+    (void)max_soc_mc;
+    (void)virtual_skin_mc;
     if (!st) return user_limit_pct;
     if (user_limit_pct != 0u) {
         st->active = 0u;
@@ -455,19 +455,14 @@ static inline uint32_t sheng_battery_thermal_bypass_step_v2(
         st->hot_since_ms = 0u;
         return user_limit_pct;
     }
-    if (!enabled || !external_connected || soc_pct < 0 ||
-        (max_soc_mc == THERMAL_NONE && batt_temp_mc == THERMAL_NONE && virtual_skin_mc == THERMAL_NONE)) {
+    if (!enabled || !external_connected || soc_pct < 0 || batt_temp_mc == THERMAL_NONE) {
         st->active = 0u;
         st->hot_pending = 0u;
         st->hot_since_ms = 0u;
         return 0u;
     }
     if (!st->active) {
-        const int soc_hot = (max_soc_mc != THERMAL_NONE) && (max_soc_mc >= 80000) &&
-                            ((batt_temp_mc == THERMAL_NONE) || (batt_temp_mc >= 40000));
-        const int charge_hot = ((virtual_skin_mc != THERMAL_NONE) && (virtual_skin_mc >= 44000)) ||
-                               ((batt_temp_mc != THERMAL_NONE) && (batt_temp_mc >= 45000));
-        if (soc_pct >= 60 && (soc_hot || charge_hot)) {
+        if (soc_pct >= 60 && batt_temp_mc >= 45000) {
             if (!st->hot_pending) {
                 st->hot_pending = 1u;
                 st->hot_since_ms = now_ms;
@@ -480,11 +475,7 @@ static inline uint32_t sheng_battery_thermal_bypass_step_v2(
             st->hot_since_ms = 0u;
         }
     } else {
-        const int soc_cool = (max_soc_mc == THERMAL_NONE) || (max_soc_mc < 70000) ||
-                             ((batt_temp_mc != THERMAL_NONE) && (batt_temp_mc < 36000));
-        const int skin_cool = (virtual_skin_mc == THERMAL_NONE) || (virtual_skin_mc < 40000);
-        const int batt_cool = (batt_temp_mc == THERMAL_NONE) || (batt_temp_mc < 41000);
-        if (soc_pct < 58 || (soc_cool && skin_cool && batt_cool)) {
+        if (soc_pct < 58 || batt_temp_mc < 41000) {
             st->active = 0u;
             st->hot_pending = 0u;
             st->hot_since_ms = 0u;

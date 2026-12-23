@@ -85,6 +85,8 @@ extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
+extern volatile uint32_t sheng_thermal_cpu_cap_khz[3] __attribute__((weak_import));
+extern volatile uint32_t sheng_thermal_cpu_safety_pct[3] __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 extern volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
 extern void sheng_wifi_awdl_panel_power(int on) __attribute__((weak_import));
@@ -1329,6 +1331,28 @@ void governorThread(void *, wait_result_t) {
                     if (want > nonTurboMax) want = nonTurboMax;
                     while (want > 0 && l.khz[want] > antiCap) --want;
                     if (want < prevWant || (want < cur[d] && curKHz > antiCap)) thermalUrgent = true;
+                }
+            }
+            // Independent ShengThermal outputs: stock Xiaomi SS-CPU cooling
+            // targets and raw-TSENS emergency ceilings. Boost cannot exceed them.
+            if (&sheng_thermal_cpu_cap_khz[0]) {
+                const uint32_t targetKhz = __atomic_load_n(
+                    &sheng_thermal_cpu_cap_khz[d], __ATOMIC_ACQUIRE);
+                if (targetKhz && l.khz[want] > targetKhz) {
+                    if (want > nonTurboMax) want = nonTurboMax;
+                    while (want > 0 && l.khz[want] > targetKhz) --want;
+                    if (curKHz > targetKhz) thermalUrgent = true;
+                }
+            }
+            if (&sheng_thermal_cpu_safety_pct[0]) {
+                const uint32_t safety = __atomic_load_n(
+                    &sheng_thermal_cpu_safety_pct[d], __ATOMIC_ACQUIRE);
+                if (safety < 100u) {
+                    const uint32_t capKhz = (uint32_t)(
+                        ((uint64_t)l.khz[nonTurboMax] * safety) / 100ull);
+                    if (want > nonTurboMax) want = nonTurboMax;
+                    while (want > 0 && l.khz[want] > capKhz) --want;
+                    if (curKHz > capKhz) thermalUrgent = true;
                 }
             }
             if (want > cur[d]) {

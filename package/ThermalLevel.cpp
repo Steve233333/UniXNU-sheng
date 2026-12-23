@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The board's temperatures as macOS's thermal pressure level, off by default. `thermal-level=1` publishes the service
-// thermalmonitord takes its level from, with the one key that carries it. It needs the temperature probe: `thermal=1`
-// (ThermalProbe.cpp) must be set as well, otherwise nothing is published and the row says st=-1.
+// The independent ShengThermal policy as macOS's thermal pressure level, off by default. `thermal-level=1` publishes the
+// AppleSMCSensorDispatcher mTPL service thermalmonitord reads and a ShengThermal IORegistry service that sheng-thermald
+// mirrors to the public notify key. It needs the TSENS probe (`thermal=1` in ThermalProbe.cpp); otherwise st=-1.
 //
 // macOS has no thermal input on this board without it: the level is never written and stays nominal while the firmware lowers the
 // CPU clusters. thermalmonitord does not compute a level; it copies the value of the SMC key mTPL into the notification
@@ -35,14 +35,16 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
 #include "ThermalLevel.h"
+#include "ShengAdc5Gen3.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" {
 // ThermalProbe.cpp: [0] stage (2: sampled), [1] samples; the hottest sensor of each group at the last sample.
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[THERMAL_GROUPS] __attribute__((weak_import));
-extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
-extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_thermal_mc[THERMAL_CONTROLLERS][THERMAL_SENSORS] __attribute__((weak_import));
+extern volatile int32_t sheng_thermal_board_stats[8] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 // Weak default (0) so static kernel linking succeeds when no sleep-state publisher is linked;
 // overridden automatically by a strong definition (e.g. ShengSleep.cpp) when present.
 volatile uint32_t sheng_system_sleeping __attribute__((weak)) = 0;
@@ -52,20 +54,26 @@ int proc_selfpid(void);
 void sheng_thermal_level_static_init(void) __asm__("__GLOBAL__sub_I_ThermalLevel.cpp");
 // 0 off, otherwise the row's st (ThermalLevel.h thermal_level_row).
 volatile int32_t native_thermal_level_state;
-// Live fused OSThermalPressureLevel (0..4) for thermal pressure consumers.
+// Live system thermal state and the per-domain ceilings consumed by CpuFreqProbe/GpuPowerProbe.
 volatile uint32_t sheng_thermal_pressure_level;
+volatile uint32_t sheng_thermal_cpu_cap_khz[SHENG_THERMAL_CPU_DOMAINS];
+volatile uint32_t sheng_thermal_cpu_safety_pct[SHENG_THERMAL_CPU_DOMAINS] = {100u, 100u, 100u};
+volatile uint32_t sheng_thermal_gpu_max_level = 8u;
 void sheng_thermal_level_probe(void);
 void sheng_thermal_level_tick(void);
 unsigned sheng_thermal_level_row(char *row, unsigned size);
 }
 
+class ShengThermal;
 namespace {
 constexpr uint64_t kMinIntervalNs = 500 * 1000 * 1000ull;   // the daemon asks once a second; nobody makes the sensors be read faster
 IOLock *gLock;
-thermal_level_state gLevel;
-thermal_level_ext_state gExt;
+ShengThermalState gThermal;
+ShengThermalOutput gThermalOut;
 thermal_level_use gUse;
 uint64_t gLastAbs, gMinIntervalAbs;
+ShengThermal *gThermalService;
+volatile int32_t gPublishedThermalLevel = -1;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 constexpr uint64_t kIopmClearHoldNs = 10ull * NSEC_PER_SEC;
 int32_t gIopmNotifiedVal = -1;
@@ -143,31 +151,61 @@ void notifyThermalRootDomain(unsigned level) {
 // The level now. Called with gLock held.
 unsigned currentLevel(bool sampleProbe) {
     const uint64_t now = mach_absolute_time();
-    if (gLevel.rounds && now - gLastAbs < gMinIntervalAbs) return gLevel.level;
+    if (gThermal.rounds && now - gLastAbs < gMinIntervalAbs) return gThermalOut.stage;
     gLastAbs = now;
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(now, &nowNs);
-    int32_t groups[THERMAL_GROUPS];
-    for (unsigned g = 0; g < THERMAL_GROUPS; ++g) groups[g] = THERMAL_NONE;
+
+    ShengThermalInput in = {};
     bool sampled = false;
     uint32_t samples = 0;
     if (&native_thermal_info[0] && &native_thermal_now[0]) {
         if (sampleProbe && sheng_thermal_sample) sheng_thermal_sample();
         sampled = native_thermal_info[0] == 2;
         samples = native_thermal_info[1];
-        if (sampled) for (unsigned g = 0; g < THERMAL_GROUPS; ++g) groups[g] = native_thermal_now[g];
+        (void)samples;
+        if (sampled) {
+            in.flags |= SHENG_THERMAL_IN_TSENS;
+            in.cpu_mc[0] = native_thermal_now[THERMAL_GROUP_CPU_D0];
+            in.cpu_mc[1] = native_thermal_now[THERMAL_GROUP_CPU_D1];
+            in.cpu_mc[2] = native_thermal_now[THERMAL_GROUP_CPU_D2];
+            in.gpu_mc = native_thermal_now[THERMAL_GROUP_GPU];
+            in.cpuss_mc = native_thermal_now[THERMAL_GROUP_CPUSS];
+            in.other_mc = native_thermal_now[THERMAL_GROUP_OTHER];
+            if (&native_thermal_mc[1][9]) in.ddr_mc = native_thermal_mc[1][9];
+        }
     }
-    thermal_level_ext_input extIn = {THERMAL_NONE, THERMAL_NONE, nowNs};
-    if (&native_battery_stats[0]) {
-        extIn.batt_mc = thermal_level_batt_mc_from_stats(
-            native_battery_stats[0], native_battery_stats[5], native_battery_stats[4]);
+    if (&sheng_thermal_board_stats) {
+        const int32_t *b = (const int32_t *)sheng_thermal_board_stats;
+        const uint32_t valid = (uint32_t)b[0];
+        if ((valid & SHENG_ADC5_MASK_VIRTUAL) == SHENG_ADC5_MASK_VIRTUAL &&
+            b[1] != -999999) {
+            in.flags |= SHENG_THERMAL_IN_BOARD;
+            in.battery_mc = b[1];
+            in.quiet_mc = b[2];
+            in.cpu_adc_mc = b[3];
+            in.wifi_mc = b[4];
+            in.charger0_mc = b[5];
+        }
     }
-    if (&native_charger_stats[0]) {
-        extIn.charger_level = thermal_level_charger_from_stats(native_charger_stats[10]);
+    if (&native_legacy_panel_off &&
+        __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u)
+        in.flags |= SHENG_THERMAL_IN_PANEL_OFF;
+    if (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u)
+        in.flags |= SHENG_THERMAL_IN_SLEEPING;
+    in.now_ms = nowNs / 1000000ull;
+    ShengThermalOutput out = {};
+    sheng_thermal_step(&gThermal, &in, &out);
+    gThermalOut = out;
+    for (unsigned d = 0; d < SHENG_THERMAL_CPU_DOMAINS; ++d) {
+        __atomic_store_n(&sheng_thermal_cpu_cap_khz[d], out.cpu_cap_khz[d], __ATOMIC_RELEASE);
+        __atomic_store_n(&sheng_thermal_cpu_safety_pct[d],
+                         out.cpu_safety_pct[d], __ATOMIC_RELEASE);
     }
-    const unsigned level = thermal_level_step_multi(&gLevel, &gExt, groups, sampled, samples, &extIn);
-    __atomic_store_n(&sheng_thermal_pressure_level, level, __ATOMIC_RELEASE);
-    return level;
+    __atomic_store_n(&sheng_thermal_gpu_max_level,
+                     out.gpu_max_level ? out.gpu_max_level : 8u, __ATOMIC_RELEASE);
+    __atomic_store_n(&sheng_thermal_pressure_level, out.stage, __ATOMIC_RELEASE);
+    return out.stage;
 }
 }  // namespace
 
@@ -181,6 +219,17 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(AppleSMCSensorDispatcher, IOService)
+
+class ShengThermal : public IOService {
+    OSDeclareDefaultStructors(ShengThermal)
+public:
+    bool publish() {
+        setName("ShengThermal");
+        registerService();
+        return true;
+    }
+};
+OSDefineMetaClassAndStructors(ShengThermal, IOService)
 
 class AppleSMCSensorDispatcherUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AppleSMCSensorDispatcherUserClient)
@@ -211,6 +260,11 @@ class AppleSMCSensorDispatcherUserClient : public IOUserClient {
         thermal_level_fill_values(values, level);
         thermal_level_use_read(&gUse, static_cast<AppleSMCSensorDispatcherUserClient *>(target)->pid);
         IOLockUnlock(gLock);
+        if (gThermalService &&
+            (int32_t)level != __atomic_load_n(&gPublishedThermalLevel, __ATOMIC_ACQUIRE)) {
+            gThermalService->setProperty("thermal-state", (unsigned long long)level, 32);
+            __atomic_store_n(&gPublishedThermalLevel, (int32_t)level, __ATOMIC_RELEASE);
+        }
         notifyThermalRootDomain(level);
         memcpy(args->structureOutput, values, sizeof values);
         return kIOReturnSuccess;
@@ -279,8 +333,11 @@ extern "C" void sheng_thermal_level_probe(void) {
     unsigned mode = 0;
     PE_parse_boot_argn("thermal-level", &mode, sizeof mode);
     if (mode != 1 || native_thermal_level_state) return;
-    thermal_level_init(&gLevel);
-    thermal_level_ext_init(&gExt);
+    sheng_thermal_init(&gThermal);
+    gThermalOut = {};
+    gThermalOut.gpu_max_level = 8u;
+    for (unsigned d = 0; d < SHENG_THERMAL_CPU_DOMAINS; ++d)
+        gThermalOut.cpu_safety_pct[d] = 100u;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     gIopmNotifiedVal = -1;
     gIopmClearPending = false;
@@ -329,6 +386,21 @@ extern "C" void sheng_thermal_level_probe(void) {
         native_thermal_level_state = -3;
         return;
     }
+    ShengThermal *thermal = OSTypeAlloc(ShengThermal);
+    if (!thermal || !thermal->init() || !thermal->attach(IOService::getPlatform()) ||
+        !thermal->start(IOService::getPlatform()) || !thermal->publish()) {
+        if (thermal) {
+            thermal->detach(IOService::getPlatform());
+            thermal->release();
+        }
+        service->release();
+        native_thermal_level_state = -3;
+        return;
+    }
+    thermal->setProperty("thermal-state", (unsigned long long)initialLevel, 32);
+    __atomic_store_n(&gPublishedThermalLevel, (int32_t)initialLevel, __ATOMIC_RELEASE);
+    gThermalService = thermal;
+    thermal->release();
     native_thermal_level_state = 1;
     service->release();   // the platform's attachment keeps it
 }
@@ -339,6 +411,11 @@ extern "C" void sheng_thermal_level_tick(void) {
     IOLockLock(gLock);
     const unsigned level = currentLevel(false);
     IOLockUnlock(gLock);
+    if (gThermalService &&
+        (int32_t)level != __atomic_load_n(&gPublishedThermalLevel, __ATOMIC_ACQUIRE)) {
+        gThermalService->setProperty("thermal-state", (unsigned long long)level, 32);
+        __atomic_store_n(&gPublishedThermalLevel, (int32_t)level, __ATOMIC_RELEASE);
+    }
     notifyThermalRootDomain(level);
 }
 
@@ -346,5 +423,6 @@ extern "C" void sheng_thermal_level_tick(void) {
 // the lock: a number may be one request behind.
 extern "C" unsigned sheng_thermal_level_row(char *row, unsigned size) {
     if (!native_thermal_level_state || !row || size < 2) return 0;
-    return thermal_level_row(row, size, native_thermal_level_state, &gLevel, &gUse);
+    return thermal_level_row(row, size, native_thermal_level_state,
+                             &gThermal, &gThermalOut, &gUse);
 }
