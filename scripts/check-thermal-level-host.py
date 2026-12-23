@@ -249,7 +249,8 @@ for banned in ("thermal_level_step_multi", "native_battery_stats", "native_charg
     if banned in probe:
         raise SystemExit(f"FAIL thermal bridge still uses retired input: {banned}")
 for required in ("ShengThermal", "sheng_thermal_step", "sheng_thermal_cpu_cap_khz",
-                 "sheng_thermal_gpu_max_level", "sheng_thermal_board_stats", "createPMAssertion"):
+                 "sheng_thermal_gpu_max_level", "sheng_thermal_board_stats", "createPMAssertion",
+                 "cpu0-cap-khz", "cpu0-safety-pct", "gpu-max-level", "thermal-reason"):
     if required not in probe and required != "createPMAssertion":
         raise SystemExit(f"FAIL ThermalLevel.cpp missing {required}")
 

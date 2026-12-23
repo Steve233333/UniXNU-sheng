@@ -111,6 +111,19 @@ static void gauge_done(ShengChargeAuth *a, uint64_t now) {
     if (a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done && !a->fg1_late_due_ms) {
         a->fg1_late_due_ms = now + Fg1LateRetryDelayMs;
     }
+    if (a->last_usb_type == 5u) {
+        /* HVDCP Class B has no Xiaomi PD/VDM contract. ADSP only needs both
+         * fuel gauges authenticated before it releases the pump/current path. */
+        diagnostics(a, 0);
+        return;
+    }
+    if (a->last_usb_type < 6u) {
+        /* Gauge authentication finished while the port was still at its
+         * initial 5 V classification. Resume once a richer type is reported. */
+        a->state = ChargeWaitType;
+        a->due_ms = now;
+        return;
+    }
     a->state = ChargeCheckPdVerified;
     a->due_ms = now + FgPostSettleMs;
 }
@@ -167,20 +180,33 @@ void sheng_charge_auth_reconnect(ShengChargeAuth *a, uint64_t now) {
 }
 void sheng_charge_auth_observe(ShengChargeAuth *a, int online, int usb_type, uint64_t now) {
     const int pd = usb_type == 6 || usb_type == 7 || usb_type == 8;
-    if (!online || (!pd && a->online)) {
-        sheng_charge_auth_reconnect(a, now);
+    if (!online) {
+        if (a->online || a->pending) sheng_charge_auth_reconnect(a, now);
         return;
     }
-    if (!a->enabled || !pd) return;
+    if (!a->enabled) return;
     if (!a->online) {
         a->online = 1;
-        a->last_usb_type = (uint8_t)usb_type;
+        a->last_usb_type = (usb_type >= 5 && usb_type <= 8) ? (uint8_t)usb_type : 0u;
         a->generation++;
         a->state = ChargeGaugeCheck;
         a->due_ms = now;
     } else {
         const uint8_t previous_type = a->last_usb_type;
-        if ((uint8_t)usb_type > a->last_usb_type) a->last_usb_type = (uint8_t)usb_type;
+        if (pd && ((uint8_t)usb_type > a->last_usb_type || previous_type < 6u))
+            a->last_usb_type = (uint8_t)usb_type;
+        else if (usb_type == 5 && previous_type < 5u)
+            a->last_usb_type = 5u;
+        if (a->state == ChargeWaitType) {
+            if (a->last_usb_type == 5u) {
+                diagnostics(a, 0);
+            } else if (a->last_usb_type >= 6u) {
+                a->tries = 0;
+                a->state = ChargeCheckPdVerified;
+                a->due_ms = now + FgPostSettleMs;
+            }
+            return;
+        }
         if (usb_type == 8 && previous_type < 8u && !a->pps_reprobed &&
             (a->state == ChargeDone || a->state == ChargeFailed) && !a->adapter_verified) {
             /* A fixed-PD (6/7) attachment can settle into PD_PPS (8) after the
@@ -198,11 +224,22 @@ void sheng_charge_auth_observe(ShengChargeAuth *a, int online, int usb_type, uin
             a->result = 0;
             a->state = ChargeAdapterCheck;
             a->due_ms = now;
+        } else if (pd && previous_type < 6u && a->gauge_verified == 3u &&
+                   (a->state == ChargeDone || a->state == ChargeFailed) &&
+                   !a->adapter_verified) {
+            a->tries = 0;
+            a->mipps_attempts = 0;
+            a->diagnostic_due = 0;
+            a->diagnostic_valid = 0;
+            a->result = 0;
+            a->state = ChargeCheckPdVerified;
+            a->due_ms = now + FgPostSettleMs;
         } else if (a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done &&
                    a->fg1_late_due_ms > now) {
             /* SharkyWoA: allow immediate late FG1 retry upon charger attach. */
             a->fg1_late_due_ms = now;
-        } else if (a->state == ChargeDone || a->state == ChargeFailed) {
+        } else if ((a->state == ChargeDone || a->state == ChargeFailed) &&
+                   a->last_usb_type >= 6u) {
             a->diagnostic_due = 1;
         }
     }
@@ -222,7 +259,7 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
         a->result = 0;
         a->state = ChargeAdapterCheck;
         a->due_ms = now;
-    } else if ((a->state == ChargeDone || a->state == ChargeFailed) &&
+    } else if ((a->state == ChargeDone || a->state == ChargeFailed || a->state == ChargeWaitType) &&
                a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done &&
                a->fg1_late_due_ms != 0 && now >= a->fg1_late_due_ms) {
         a->fg1_late_done = 1;
@@ -305,6 +342,8 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
             return scalar(a, out, Get, diagnostic_properties[a->diagnostic_cursor], 0);
         a->state = a->result ? ChargeFailed : ChargeDone;
         a->due_ms = now + 30000;
+        return 0;
+    case ChargeWaitType:
         return 0;
     default:
         return 0;
@@ -512,7 +551,7 @@ void sheng_charge_auth_timeout(ShengChargeAuth *a, uint64_t now) {
 }
 uint32_t sheng_charge_auth_wait_ms(const ShengChargeAuth *a, uint64_t now) {
     if (!a->enabled || !a->online || a->pending || a->state == ChargeIdle) return 0;
-    if (a->state == ChargeDone || a->state == ChargeFailed) {
+    if (a->state == ChargeDone || a->state == ChargeFailed || a->state == ChargeWaitType) {
         uint64_t next = 0;
         if (a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done && a->fg1_late_due_ms != 0)
             next = (a->fg1_late_due_ms < a->due_ms) ? a->fg1_late_due_ms : a->due_ms;

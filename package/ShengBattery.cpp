@@ -224,13 +224,17 @@ class ShengBattery : public IOPMPowerSource {
             }
             sheng_battmgr_refresh(&bm, 1);
         }
-        const int connected = ((status >> 19) & 1) && !usbDisconnected;
+        const int bm_online = ((bm.valid >> BmUsbOnline) & 1u) &&
+                              bm.value[BmUsbOnline] != 0;
+        const int connected = ((((status >> 19) & 1) && !usbDisconnected) || bm_online);
         const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
         /* Match SharkyWoA bm_auth_should_start_mipps(): accept either UCSI PD sink OR firmware RealType PD/DRP/PPS. */
         const int real_type = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
         const int xm_pd = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0 &&
                           real_type >= 6 && real_type <= 8;
-        const int auth_type = xm_pd ? real_type : (pd_sink ? 6 : 5);
+        const int hvdcp = ((bm.valid >> BmUsbOnline) & 1u) &&
+                          bm.value[BmUsbOnline] != 0 && real_type == 0x84;
+        const int auth_type = xm_pd ? real_type : (pd_sink ? 6 : (hvdcp ? 5 : 1));
         sheng_charge_auth_observe(&auth, connected, auth_type, now);
         return true;
     }
@@ -584,6 +588,7 @@ class ShengBattery : public IOPMPowerSource {
         in.now_ms = now;
         if (chargeFresh) in.flags |= SHENG_CHARGE_FACT_FRESH;
         if (chargePump.verification_failed) in.flags |= SHENG_CHARGE_FACT_PUMP_UNVERIFIED;
+        if (auth.gauge_verified == 3u) in.flags |= SHENG_CHARGE_FACT_GAUGE_VERIFIED;
         bool pumpKnown = false;
         uint32_t pumpVoltageMv = 0;
         in.pump_bus_current_ma = chargePumpTelemetry(&pumpVoltageMv, &pumpKnown);
@@ -619,6 +624,7 @@ class ShengBattery : public IOPMPowerSource {
         pumpIn.pump_bus_known = in.pump_bus_known;
         pumpIn.pump_bus_voltage_mv = pumpVoltageMv;
         pumpIn.pump_bus_voltage_known = pumpKnown ? 1u : 0u;
+        pumpIn.route = out.route;
         pumpIn.now_ms = now;
         ShengChargePumpOutput pumpOut = {};
         sheng_charge_pump_step(&chargePump, &pumpIn, &pumpOut);
@@ -707,7 +713,14 @@ class ShengBattery : public IOPMPowerSource {
                     if (!auth.host_ready && qcom_ucsi_request_data_host) ucsiSend(qcom_ucsi_request_data_host(ucsiOut));
                 }
             }
+            const uint32_t authBefore = auth.state;
             n = sheng_charge_auth_next(&auth, chargeNowMs(), out);
+            if (!n && authBefore != auth.state &&
+                (auth.state == ChargeDone || auth.state == ChargeFailed)) {
+                /* Refresh the slow fields immediately so Authentic/SlaveAuthentic
+                 * and HVDCP mode telemetry reflect the completed handshake. */
+                sheng_battmgr_refresh(&bm, 1);
+            }
         }
         if (!n) {
             const uint32_t delay = sheng_charge_auth_wait_ms(&auth, chargeNowMs());
@@ -1048,8 +1061,12 @@ class ShengBattery : public IOPMPowerSource {
             if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {
                 int type = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;
                 if (!type && (bm.valid >> BmUsbType) & 1) type = bm.value[BmUsbType];
-                if (type < 6 && (bm.valid >> BmRealType) & 1 && bm.value[BmRealType] >= 6 && bm.value[BmRealType] <= 8)
-                    type = bm.value[BmRealType];
+                if (type < 6 && (bm.valid >> BmRealType) & 1) {
+                    const int real = bm.value[BmRealType];
+                    if (real == 0x84) type = 5;
+                    else if (real >= 6 && real <= 8) type = real;
+                }
+                if (type <= 0) type = 1;
                 sheng_charge_auth_observe(&auth, bm.value[BmUsbOnline], type, chargeNowMs());
             }
         }

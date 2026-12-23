@@ -64,7 +64,8 @@ enum {
     SHENG_CC_REASON_PUMP_BLOCKED    = 1u << 13,
     SHENG_CC_REASON_CYCLES_AGED     = 1u << 14,
     SHENG_CC_REASON_PUMP_UNVERIFIED = 1u << 15,
-    SHENG_CC_REASON_STALE_OBSERVATION = 1u << 16
+    SHENG_CC_REASON_STALE_OBSERVATION = 1u << 16,
+    SHENG_CC_REASON_GAUGE_UNVERIFIED = 1u << 17
 };
 
 /* Temperature regions, in the same 0.1 C units as xm,charger-jeita-fcc-ranges. */

@@ -46,7 +46,8 @@ enum {
     SHENG_CHARGE_FACT_ICL_MAX_KNOWN  = 1u << 9,
     SHENG_CHARGE_FACT_VBUS_KNOWN     = 1u << 10,
     SHENG_CHARGE_FACT_FRESH          = 1u << 11,
-    SHENG_CHARGE_FACT_PUMP_UNVERIFIED = 1u << 12
+    SHENG_CHARGE_FACT_PUMP_UNVERIFIED = 1u << 12,
+    SHENG_CHARGE_FACT_GAUGE_VERIFIED = 1u << 13
 };
 
 enum {
@@ -216,6 +217,11 @@ static inline void sheng_charge_controller_step(ShengChargeCellState *cellState,
     for (unsigned i = 0; i < sizeof(*out); ++i) ((uint8_t *)out)[i] = 0u;
 
     const uint8_t route = sheng_charge_controller_route(in->flags, in->usb_adapter, in->usb_real_type);
+    const uint8_t highPowerRoute = route == SHENG_CHARGE_ROUTE_HVDCP ||
+                                   route == SHENG_CHARGE_ROUTE_PD ||
+                                   route == SHENG_CHARGE_ROUTE_PD_DRP ||
+                                   route == SHENG_CHARGE_ROUTE_PPS ||
+                                   route == SHENG_CHARGE_ROUTE_MIPPS;
     if ((in->flags & SHENG_CHARGE_FACT_FRESH) == 0u) {
         out->route = route;
         out->fcc_ua = SHENG_CC_FCC_MIN_UA;
@@ -241,25 +247,26 @@ static inline void sheng_charge_controller_step(ShengChargeCellState *cellState,
 
     const uint8_t pumpUnverified =
         (in->flags & SHENG_CHARGE_FACT_PUMP_UNVERIFIED) != 0u;
+    const uint8_t gaugeVerified =
+        (in->flags & SHENG_CHARGE_FACT_GAUGE_VERIFIED) != 0u;
     uint8_t level = cell.thermal_level > 15u ? 15u : cell.thermal_level;
     if (pumpUnverified && level < 7u) level = 7u;
     uint32_t protocolFcc = sheng_charge_controller_protocol_fcc(route, level);
     uint32_t fcc = cell.fcc_ua < protocolFcc ? cell.fcc_ua : protocolFcc;
+    if (!gaugeVerified && highPowerRoute && fcc > 4920000u)
+        fcc = 4920000u;
     if (pumpUnverified && fcc > 4920000u) fcc = 4920000u;
     if (fcc > SHENG_CC_FCC_MAX_UA) fcc = SHENG_CC_FCC_MAX_UA;
     if (fcc < SHENG_CC_FCC_MIN_UA) fcc = SHENG_CC_FCC_MIN_UA;
 
     uint8_t pumpAllowed = cell.allow_pump;
-    if (route != SHENG_CHARGE_ROUTE_HVDCP &&
-        route != SHENG_CHARGE_ROUTE_PD &&
-        route != SHENG_CHARGE_ROUTE_PD_DRP &&
-        route != SHENG_CHARGE_ROUTE_PPS &&
-        route != SHENG_CHARGE_ROUTE_MIPPS) pumpAllowed = 0u;
+    if (!highPowerRoute) pumpAllowed = 0u;
     if (route == SHENG_CHARGE_ROUTE_MIPPS) {
         if ((in->flags & (SHENG_CHARGE_FACT_AUTH_VERIFIED |
                           SHENG_CHARGE_FACT_PD_VERIFIED)) == 0u)
             pumpAllowed = 0u;
     }
+    if (!gaugeVerified) pumpAllowed = 0u;
     if (pumpUnverified) pumpAllowed = 0u;
     if ((in->flags & SHENG_CHARGE_FACT_PUMP_KNOWN) != 0u &&
         (in->flags & (SHENG_CHARGE_FACT_PUMP1_OK | SHENG_CHARGE_FACT_PUMP2_OK)) !=
@@ -267,6 +274,7 @@ static inline void sheng_charge_controller_step(ShengChargeCellState *cellState,
         pumpAllowed = 0u;
 
     uint8_t allowBoost = cell.allow_input_boost;
+    if (!gaugeVerified) allowBoost = 0u;
     if ((in->flags & SHENG_CHARGE_FACT_USB_ONLINE) == 0u ||
         (in->flags & SHENG_CHARGE_FACT_CHARGING) == 0u ||
         (in->flags & SHENG_CHARGE_FACT_SUSPENDED) != 0u)
@@ -372,6 +380,8 @@ static inline void sheng_charge_controller_step(ShengChargeCellState *cellState,
     out->fv_mv = cell.fv_mv;
     out->reason_mask = cell.reason_mask;
     if (pumpUnverified) out->reason_mask |= SHENG_CC_REASON_PUMP_UNVERIFIED;
+    if (!gaugeVerified && highPowerRoute)
+        out->reason_mask |= SHENG_CC_REASON_GAUGE_UNVERIFIED;
     out->thermal_level = level;
     out->route = route;
     out->temp_region = cell.temp_region;

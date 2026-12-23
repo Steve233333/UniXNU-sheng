@@ -16,7 +16,10 @@ controller the only owner of ADSP charging-envelope writes:
   `thermal-normal.conf` step tables, physical TSENS trips, hysteresis, and a
   three-second 125 C critical confirmation. It publishes independent CPU
   frequency ceilings, CPU safety percentages, GPU OPP ceilings, and the
-  `thermal-state` property. It does not write charging FCC, ICL, or thermal level.
+  `thermal-state` property. Read-only IORegistry properties expose
+  `cpu{0,1,2}-cap-khz`, `cpu{0,1,2}-safety-pct`, `gpu-max-level`, and
+  `thermal-reason`, updated only when their values change. It does not write
+  charging FCC, ICL, or thermal level.
 - `sheng-thermald` is event-driven and does not poll. It maps the
   `ShengThermal` IORegistry property to `com.apple.system.thermalpressurelevel`.
   macOS `powerd` consumes that pressure notification. The existing
@@ -35,13 +38,19 @@ controller the only owner of ADSP charging-envelope writes:
   post-wake snapshot. A failed baseline downshift must land inside the requested
   current window and is retried at most twice, preventing repeated 1.6 A voter
   writes when firmware acknowledges a write without changing the read-back.
+  Fuel-gauge authentication starts as soon as external power is present; HVDCP
+  completes only the two cell gauges and never enters PD/VDM, while PD/PPS
+  continues into adapter authentication. High-power current and pump permission
+  stay gated until both gauges verify.
 - `ShengChargePump` supervises the stock ADSP BQ2597x path. The stock ADSP
   firmware owns the actual BQ2597x register sequence; the AP layer holds the
   macOS power assertion only while fresh pump current and voltage telemetry
-  prove delivery. If delivery is unproven for 15 seconds, it drops pump
-  permission, caps the policy to a fixed safe path, releases the assertion, and
-  retries after 120 seconds. Sleep releases the assertion, and wake requires a
-  new ADSP cycle before writes resume.
+  prove delivery. Its 30-second verification window starts only after the gauge
+  gate permits the high-power route. A verified failure latches for that
+  attachment, drops pump permission, caps the policy to a fixed safe path, and
+  releases the assertion; a new cable generation or route change clears the
+  latch. Sleep releases the assertion, and wake requires a new ADSP cycle before
+  writes resume.
 - The previous automatic `battery-thermal-bypass` second charging owner was
   removed. Only an explicit user charge limit still reaches `XM_PROP_SMART_CHG`.
 
@@ -51,8 +60,11 @@ dual-camera/UVC, DP, GPU, and Data layout are unchanged.
 ## Host validation
 
 - `SHENG_NO_SANITIZE=1 python3 scripts/check-charge-thermal-host.py`
-  - PASS, 112 charging architecture checks, C++17 header check, 22
+  - PASS, 114 charging architecture checks, C++17 header check, 22
     `ShengBattery.cpp` contract checks
+- `SHENG_NO_SANITIZE=1 python3 scripts/check-charger-auth-host.py`
+  - PASS, including 5 V-to-HVDCP gauge-only authentication, PD/PPS adapter
+    authentication, delayed retry, replacement sources, and direct-VDM fallback
 - `SHENG_NO_SANITIZE=1 python3 scripts/check-thermal-level-host.py`
   - PASS, stock tables, physical trips, service bridge, and macOS host suite
 - `python3 scripts/check-log-formats.py`
@@ -78,16 +90,16 @@ Directory:
   `boot-8gb-4k-final-thermal-charge.img`
   - bytes: 71,114,752
   - SHA-256:
-    `69660be2c8d4d0bd66b7d17b34e8ba7225bfadfd941b67e651cf199bb0d135c9`
+    `6829468700f5743ca8ab1591d01601acf3c2f2294057f607df4fae06257efd63`
 - Prelinked kernel Mach-O:
   - SHA-256:
-    `544423e4f194e72b2c9caa3c1725f041ddcc9353221e4aef00c3b53c2208af16`
+    `5a9734121be7800c3df00be6465964edac842fcfc5ef767179262ade132d8836`
 - Embedded payload kernel (entry probe + source-crypto seal):
   - SHA-256:
-    `0b7af7e5c0111330a09841b4365fa310cba6201062a4f4fc1699e9251c9976f1`
+    `529e20932ee5aadd03f0405f98ec803ea58e488dbe6b4d57832ee8047228a07d`
 - Payload FAT image:
   - SHA-256:
-    `ddaca197ae70ce1332aa2314cbe0332a842a8448dc2fb24dc6fa7950d708450e`
+    `033892d097feb80f71e249b5cf5b9aecad1a390d08718a47dbe0f98c44a37524`
 - Runtime addon:
   - SHA-256:
     `bd0fac51ab91f479ab43808bd184cfb2975a4c6c1ba23a742d8b9030ce491b39`

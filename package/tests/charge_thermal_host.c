@@ -237,7 +237,7 @@ static ShengChargeControllerInput hv_input(void)
                SHENG_CHARGE_FACT_PUMP_KNOWN | SHENG_CHARGE_FACT_PUMP1_OK |
                SHENG_CHARGE_FACT_PUMP2_OK | SHENG_CHARGE_FACT_ICL_KNOWN |
                SHENG_CHARGE_FACT_ICL_MAX_KNOWN | SHENG_CHARGE_FACT_VBUS_KNOWN |
-               SHENG_CHARGE_FACT_FRESH;
+               SHENG_CHARGE_FACT_FRESH | SHENG_CHARGE_FACT_GAUGE_VERIFIED;
     in.usb_adapter = 2;
     in.usb_real_type = 0x84;
     in.icl_current_ua = 1600000;
@@ -384,6 +384,16 @@ static void test_routes_tables_and_pump_gate(void)
     CHECK(out.control_flags == 0u && !out.allow_fast && !out.allow_pump &&
           !out.icl_due && (out.reason_mask & SHENG_CC_REASON_STALE_OBSERVATION));
 
+    /* HVDCP must not boost or claim pump permission before both gauges verify. */
+    sheng_charge_cell_init(&cell);
+    sheng_charge_controller_init(&ctrl);
+    in = hv_input();
+    in.flags &= ~SHENG_CHARGE_FACT_GAUGE_VERIFIED;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(!out.allow_pump && !out.allow_input_boost && !out.icl_due &&
+          out.fcc_ua <= 4920000u &&
+          (out.reason_mask & SHENG_CC_REASON_GAUGE_UNVERIFIED));
+
     /* A pump that never reports measured delivery gets a safe fixed-path cap. */
     sheng_charge_cell_init(&cell);
     sheng_charge_controller_init(&ctrl);
@@ -417,6 +427,7 @@ static void test_routes_tables_and_pump_gate(void)
     pin.pump_bus_current_ma = 0u;
     pin.pump_bus_voltage_known = 1u;
     pin.pump_bus_voltage_mv = 8600u;
+    pin.route = SHENG_CHARGE_ROUTE_HVDCP;
     pin.now_ms = 1000u;
     sheng_charge_pump_step(&pump, &pin, &pout);
     CHECK(!pout.active && pout.blocked_by_freshness && !pout.request_cpu_assertion);
@@ -424,7 +435,7 @@ static void test_routes_tables_and_pump_gate(void)
     sheng_charge_pump_step(&pump, &pin, &pout);
     CHECK(pout.active && pout.request_cpu_assertion && !pout.verified_delivery &&
           pump.pending_verification);
-    pin.now_ms = 16000u;
+    pin.now_ms = 31000u;
     sheng_charge_pump_step(&pump, &pin, &pout);
     CHECK(pump.verification_failed && pump.verification_failures == 1u &&
           pout.blocked_by_verification && !pout.active && !pout.request_cpu_assertion);
@@ -432,7 +443,12 @@ static void test_routes_tables_and_pump_gate(void)
     pin.now_ms = 100000u;
     sheng_charge_pump_step(&pump, &pin, &pout);
     CHECK(pump.verification_failed && pout.blocked_by_verification && !pout.active);
-    pin.now_ms = 136000u;
+    pin.now_ms = 180000u;
+    sheng_charge_pump_step(&pump, &pin, &pout);
+    CHECK(pump.verification_failed && pout.blocked_by_verification && !pout.active);
+    /* A new route/cable generation clears the latch and may verify again. */
+    pin.route = SHENG_CHARGE_ROUTE_PD;
+    pin.now_ms = 200000u;
     sheng_charge_pump_step(&pump, &pin, &pout);
     CHECK(!pump.verification_failed && pout.active && pout.request_cpu_assertion &&
           pout.verified_delivery);

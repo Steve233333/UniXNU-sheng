@@ -15,7 +15,7 @@ enum {
     ChargeAdapterCheck, ChargeHostRole, ChargeVdmWrite, ChargeVdmState, ChargeVdmDigest,
     ChargeAdapterId, ChargeVerified, ChargeReverse, ChargeCompensation, ChargePdMark,
     ChargeDiagnostics, ChargeDone, ChargeFailed,
-    ChargeCheckPdVerified, ChargeCheckFastchg
+    ChargeCheckPdVerified, ChargeCheckFastchg, ChargeWaitType
 };
 enum {
     ChargeAdapterSvid, ChargePdo2, ChargeAdapterIdValue, ChargeApdoMax, ChargePowerMax,
@@ -47,7 +47,9 @@ void sheng_charge_auth_init(ShengChargeAuth *, const ShengChargeCrypto *);
 /* Retire an attachment. An outstanding exchange keeps its queue slot until its
  * reply or timeout, so the reply cannot advance a replacement attachment. */
 void sheng_charge_auth_reconnect(ShengChargeAuth *, uint64_t now_ms);
-/* Called after a battery refresh. Authentication runs once per PD attachment. */
+/* Called after a battery refresh. Every external supply starts fuel-gauge
+ * authentication; HVDCP (usb_type 5) stops after diagnostics, while PD/DRP/PPS
+ * (6..8) continue into adapter authentication. */
 void sheng_charge_auth_observe(ShengChargeAuth *, int online, int usb_type, uint64_t now_ms);
 /* All requests share the battery manager's serialized GLINK queue. */
 uint32_t sheng_charge_auth_next(ShengChargeAuth *, uint64_t now_ms, uint8_t out[SHENG_CHARGE_REQUEST_BYTES]);

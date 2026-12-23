@@ -116,7 +116,9 @@ static void run(struct firmware *f) {
     complete(&a,f,&now);
     sheng_charge_auth_observe(&a,0,0,now);
     sheng_charge_auth_observe(&a,1,1,now);
-    require(!a.online && !a.pending,"Reconnecting to a computer retained the prior PD authentication");
+    require(a.online && a.state==ChargeGaugeCheck && !a.gauge_verified &&
+            !a.adapter_verified && !a.pending,
+            "Reconnecting to a computer did not discard prior authentication and restart gauge authentication");
 }
 static void reconnect(void) {
     ShengChargeAuth a;
@@ -320,6 +322,52 @@ static void adaptive_discovery_and_direct_vdm(void) {
     require(a.state == ChargeDone && a.diagnostic_due == 1,
             "PD->PD_PPS re-probe was not one-shot");
 }
+static void hvdcp_gauge_only(void) {
+    ShengChargeAuth a;
+    const ShengChargeCrypto crypto = {random_bytes, hmac};
+    struct firmware f = {0};
+    uint8_t request[52], reply[52];
+    uint64_t now = 0;
+    unsigned saw_vdm = 0, saw_pdo2 = 0, saw_pd_check = 0;
+
+    sheng_charge_auth_init(&a, &crypto);
+    /* The port starts as an unknown 5 V source, authenticates the cells, then
+     * resolves to HVDCP Class B. No PD/VDM request may be sent during either. */
+    sheng_charge_auth_observe(&a, 1, 1, 0);
+    for (unsigned g = 0; g < 100 && a.state != ChargeWaitType; ++g) {
+        if (now < a.due_ms) now = a.due_ms;
+        unsigned n = sheng_charge_auth_next(&a, now, request);
+        if (!n) {now++; continue;}
+        unsigned rn = answer(&f, request, n, reply);
+        require(sheng_charge_auth_receive(&a, reply, rn, now), "HVDCP gauge reply rejected");
+    }
+    require(a.state == ChargeWaitType && a.gauge_verified == 3 && a.adapter_verified == 0,
+            "Gauge authentication did not stop at the unresolved 5 V type");
+    sheng_charge_auth_observe(&a, 1, 5, now);
+    for (unsigned g = 0; g < 200 && a.state != ChargeDone && a.state != ChargeFailed; ++g) {
+        if (now < a.due_ms) now = a.due_ms;
+        unsigned n = sheng_charge_auth_next(&a, now, request);
+        if (!n) {now++; continue;}
+        const uint32_t op = word(request + 8);
+        const uint32_t prop = word(request + (n == 24 ? 16 : 12));
+        if (a.state == ChargeVdmWrite || a.state == ChargeVdmState ||
+            a.state == ChargeVdmDigest) saw_vdm = 1;
+        if (a.state == ChargeAdapterCheck && prop == 0x19) saw_pdo2 = 1;
+        if (a.state == ChargeCheckPdVerified) saw_pd_check = 1;
+        unsigned rn = answer(&f, request, n, reply);
+        require(sheng_charge_auth_receive(&a, reply, rn, now), "HVDCP gauge reply rejected");
+        (void)op;
+    }
+    require(f.gauges == 3 && a.gauge_verified == 3 && a.adapter_verified == 0 &&
+            f.verified == 0 && f.pd_verified == 0 && a.state == ChargeDone,
+            "HVDCP did not authenticate both gauges and stop before adapter VDM");
+    require(!saw_vdm && !saw_pdo2 && !saw_pd_check,
+            "HVDCP unexpectedly entered PD/PPS adapter authentication");
+
+    sheng_charge_auth_observe(&a, 0, 0, now);
+    require(!a.online && !a.gauge_verified && !a.adapter_verified,
+            "Unplugging HVDCP retained an authenticated source");
+}
 static void sharkywoa_parity(void) {
     ShengChargeAuth a;
     const ShengChargeCrypto crypto = {random_bytes, hmac};
@@ -520,6 +568,7 @@ int main(void) {
     reconnect();
     delayed_svid_and_throttle();
     adaptive_discovery_and_direct_vdm();
+    hvdcp_gauge_only();
     sharkywoa_parity();
     puts("PASS charge authentication: Linux word order, HMAC, adaptive PPS discovery, direct-VDM fallback, replacement sources, delayed retry, diagnostic throttle and SharkyWoA 1:1 parity");
 }

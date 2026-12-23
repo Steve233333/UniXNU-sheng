@@ -74,6 +74,14 @@ thermal_level_use gUse;
 uint64_t gLastAbs, gMinIntervalAbs;
 ShengThermal *gThermalService;
 volatile int32_t gPublishedThermalLevel = -1;
+volatile uint32_t gPublishedCpuCap[SHENG_THERMAL_CPU_DOMAINS] = {
+    UINT32_MAX, UINT32_MAX, UINT32_MAX
+};
+volatile uint32_t gPublishedCpuSafety[SHENG_THERMAL_CPU_DOMAINS] = {
+    UINT32_MAX, UINT32_MAX, UINT32_MAX
+};
+volatile uint32_t gPublishedGpuMax = UINT32_MAX;
+volatile uint32_t gPublishedReason = UINT32_MAX;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 constexpr uint64_t kIopmClearHoldNs = 10ull * NSEC_PER_SEC;
 int32_t gIopmNotifiedVal = -1;
@@ -207,6 +215,8 @@ unsigned currentLevel(bool sampleProbe) {
     __atomic_store_n(&sheng_thermal_pressure_level, out.stage, __ATOMIC_RELEASE);
     return out.stage;
 }
+
+void publishThermalDetails(const ShengThermalOutput *out);
 }  // namespace
 
 class AppleSMCSensorDispatcher : public IOService {
@@ -230,6 +240,32 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(ShengThermal, IOService)
+
+namespace {
+void publishThermalDetails(const ShengThermalOutput *out) {
+    if (!gThermalService || !out) return;
+    static const char *const kCapNames[SHENG_THERMAL_CPU_DOMAINS] = {
+        "cpu0-cap-khz", "cpu1-cap-khz", "cpu2-cap-khz"
+    };
+    static const char *const kSafetyNames[SHENG_THERMAL_CPU_DOMAINS] = {
+        "cpu0-safety-pct", "cpu1-safety-pct", "cpu2-safety-pct"
+    };
+    for (unsigned d = 0; d < SHENG_THERMAL_CPU_DOMAINS; ++d) {
+        const uint32_t cap = out->cpu_cap_khz[d];
+        if (__atomic_exchange_n(&gPublishedCpuCap[d], cap, __ATOMIC_ACQ_REL) != cap)
+            gThermalService->setProperty(kCapNames[d], (unsigned long long)cap, 32);
+        const uint32_t safety = out->cpu_safety_pct[d];
+        if (__atomic_exchange_n(&gPublishedCpuSafety[d], safety, __ATOMIC_ACQ_REL) != safety)
+            gThermalService->setProperty(kSafetyNames[d], (unsigned long long)safety, 32);
+    }
+    const uint32_t gpu = out->gpu_max_level ? out->gpu_max_level : 8u;
+    if (__atomic_exchange_n(&gPublishedGpuMax, gpu, __ATOMIC_ACQ_REL) != gpu)
+        gThermalService->setProperty("gpu-max-level", (unsigned long long)gpu, 32);
+    const uint32_t reason = out->reason_mask;
+    if (__atomic_exchange_n(&gPublishedReason, reason, __ATOMIC_ACQ_REL) != reason)
+        gThermalService->setProperty("thermal-reason", (unsigned long long)reason, 32);
+}
+}  // namespace
 
 class AppleSMCSensorDispatcherUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AppleSMCSensorDispatcherUserClient)
@@ -255,8 +291,10 @@ class AppleSMCSensorDispatcherUserClient : public IOUserClient {
     static IOReturn sValues(OSObject *target, void *, IOExternalMethodArguments *args) {
         if (!args->structureOutput) return kIOReturnBadArgument;
         uint32_t values[THERMAL_LEVEL_SLOTS];
+        ShengThermalOutput snapshot;
         IOLockLock(gLock);
         const unsigned level = currentLevel(true);
+        snapshot = gThermalOut;
         thermal_level_fill_values(values, level);
         thermal_level_use_read(&gUse, static_cast<AppleSMCSensorDispatcherUserClient *>(target)->pid);
         IOLockUnlock(gLock);
@@ -265,6 +303,7 @@ class AppleSMCSensorDispatcherUserClient : public IOUserClient {
             gThermalService->setProperty("thermal-state", (unsigned long long)level, 32);
             __atomic_store_n(&gPublishedThermalLevel, (int32_t)level, __ATOMIC_RELEASE);
         }
+        publishThermalDetails(&snapshot);
         notifyThermalRootDomain(level);
         memcpy(args->structureOutput, values, sizeof values);
         return kIOReturnSuccess;
@@ -400,6 +439,7 @@ extern "C" void sheng_thermal_level_probe(void) {
     thermal->setProperty("thermal-state", (unsigned long long)initialLevel, 32);
     __atomic_store_n(&gPublishedThermalLevel, (int32_t)initialLevel, __ATOMIC_RELEASE);
     gThermalService = thermal;
+    publishThermalDetails(&gThermalOut);
     thermal->release();
     native_thermal_level_state = 1;
     service->release();   // the platform's attachment keeps it
@@ -408,14 +448,17 @@ extern "C" void sheng_thermal_level_probe(void) {
 extern "C" void sheng_thermal_level_tick(void) {
     if (native_thermal_level_state != 1 || !gLock) return;
     if (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) return;
+    ShengThermalOutput snapshot;
     IOLockLock(gLock);
     const unsigned level = currentLevel(false);
+    snapshot = gThermalOut;
     IOLockUnlock(gLock);
     if (gThermalService &&
         (int32_t)level != __atomic_load_n(&gPublishedThermalLevel, __ATOMIC_ACQUIRE)) {
         gThermalService->setProperty("thermal-state", (unsigned long long)level, 32);
         __atomic_store_n(&gPublishedThermalLevel, (int32_t)level, __ATOMIC_RELEASE);
     }
+    publishThermalDetails(&snapshot);
     notifyThermalRootDomain(level);
 }
 

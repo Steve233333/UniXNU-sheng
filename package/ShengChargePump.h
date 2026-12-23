@@ -19,8 +19,7 @@ enum {
     SHENG_CHARGE_PUMP_MIN_VOLTAGE_MV = 4500u
 };
 
-#define SHENG_CHARGE_PUMP_VERIFY_MS 15000ull
-#define SHENG_CHARGE_PUMP_RETRY_MS  120000ull
+#define SHENG_CHARGE_PUMP_VERIFY_MS 30000ull
 
 typedef struct {
     uint8_t initialized;
@@ -29,10 +28,10 @@ typedef struct {
     uint8_t deep_sleep;
     uint8_t pending_verification;
     uint8_t verification_failed;
+    uint8_t last_route;
     uint32_t sessions;
     uint32_t verification_failures;
     uint64_t pending_since_ms;
-    uint64_t retry_at_ms;
 } ShengChargePumpState;
 
 typedef struct {
@@ -49,6 +48,7 @@ typedef struct {
     uint8_t pump_bus_known;
     uint32_t pump_bus_voltage_mv;
     uint8_t pump_bus_voltage_known;
+    uint8_t route;
     uint64_t now_ms;
 } ShengChargePumpInput;
 
@@ -75,7 +75,6 @@ static inline void sheng_charge_pump_clear_verification(ShengChargePumpState *st
     st->pending_verification = 0u;
     st->verification_failed = 0u;
     st->pending_since_ms = 0u;
-    st->retry_at_ms = 0u;
 }
 
 static inline void sheng_charge_pump_step(ShengChargePumpState *st,
@@ -83,7 +82,13 @@ static inline void sheng_charge_pump_step(ShengChargePumpState *st,
                                           ShengChargePumpOutput *out)
 {
     if (!st || !in || !out) return;
-    if (!st->initialized) st->initialized = 1u;
+    if (!st->initialized) {
+        st->initialized = 1u;
+        st->last_route = in->route;
+    } else if (in->route != st->last_route) {
+        st->last_route = in->route;
+        sheng_charge_pump_clear_verification(st);
+    }
     for (unsigned i = 0; i < sizeof(*out); ++i) ((uint8_t *)out)[i] = 0u;
 
     const uint8_t eligible = in->external && in->online && in->charging && !in->full &&
@@ -110,15 +115,10 @@ static inline void sheng_charge_pump_step(ShengChargePumpState *st,
     }
 
     if (st->verification_failed) {
-        if (in->now_ms < st->retry_at_ms) {
-            st->active = 0u;
-            st->cpu_assertion = 0u;
-            out->blocked_by_verification = 1u;
-            return;
-        }
-        st->verification_failed = 0u;
-        st->pending_verification = 0u;
-        st->retry_at_ms = 0u;
+        st->active = 0u;
+        st->cpu_assertion = 0u;
+        out->blocked_by_verification = 1u;
+        return;
     }
 
     if (!in->controller_allow) {
@@ -139,7 +139,6 @@ static inline void sheng_charge_pump_step(ShengChargePumpState *st,
         st->deep_sleep = 0u;
         st->pending_verification = 0u;
         st->verification_failed = 0u;
-        st->retry_at_ms = 0u;
         out->active = 1u;
         out->request_cpu_assertion = 1u;
         out->verified_delivery = 1u;
@@ -156,7 +155,6 @@ static inline void sheng_charge_pump_step(ShengChargePumpState *st,
         st->cpu_assertion = 0u;
         st->pending_verification = 0u;
         st->verification_failed = 1u;
-        st->retry_at_ms = in->now_ms + SHENG_CHARGE_PUMP_RETRY_MS;
         ++st->verification_failures;
         out->blocked_by_verification = 1u;
         return;
