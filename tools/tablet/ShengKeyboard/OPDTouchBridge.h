@@ -32,6 +32,7 @@ typedef void (^OPDTouchEdgeHandler)(BOOL isDown, double normX, double normY);
                            rotationDeg:(int32_t)rotationDeg;
 - (BOOL)clearDirectTouchRect;
 - (void)setTouchMode:(uint32_t)newMode;
+- (NSString *)diagnosticSummary;
 
 @end
 

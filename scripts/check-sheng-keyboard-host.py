@@ -116,6 +116,9 @@ for marker in (
     "clearAllKeys",
     "hasExternalHardwareKeyboard",
     "logBridgeEvent(",
+    "Offline HID input probe",
+    "_directDevice",
+    "diagnosticSummary",
 ):
     if marker not in bridge:
         raise SystemExit(f"FAIL: Sheng HID bridge missing {marker!r}")
@@ -136,6 +139,7 @@ for marker in (
     "isLoginWindow: isLoginWindowSession",
     "application.setActivationPolicy(.accessory)",
     "withExtendedLifetime(delegate)",
+    "ShengKeyboardDiagnosticHUD",
 ):
     if marker not in main_swift:
         raise SystemExit(f"FAIL: Sheng launch shell missing {marker!r}")
