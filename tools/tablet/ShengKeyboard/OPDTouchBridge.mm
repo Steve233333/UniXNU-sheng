@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Sheng HID bridge for the unmodified OPPO Pad Mini keyboard core.
+
+#import "OPDTouchBridge.h"
+
+#import <CoreFoundation/CoreFoundation.h>
+#import <IOKit/hid/IOHIDManager.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+static constexpr uint16_t kVendorID = 0x2717;
+static constexpr uint16_t kKeyboardProductID = 0x6f01;
+static constexpr uint16_t kControlProductID = 0x6f02;
+static constexpr uint8_t kFeatureReportID = 7;
+static constexpr uint8_t kFeatureVersion = 1;
+static constexpr uint8_t kOpSetKeyState = 1;
+static constexpr uint8_t kOpClearAll = 2;
+static constexpr uint8_t kPacketLength = 10;
+
+static uint32_t deviceUInt32(IOHIDDeviceRef device, CFStringRef key) {
+    if (!device) return 0;
+    CFTypeRef value = IOHIDDeviceGetProperty(device, key);
+    if (!value || CFGetTypeID(value) != CFNumberGetTypeID()) return 0;
+    int32_t number = 0;
+    return CFNumberGetValue((CFNumberRef)value, kCFNumberSInt32Type, &number)
+        ? static_cast<uint32_t>(number)
+        : 0;
+}
+
+static BOOL isShengVirtualDevice(IOHIDDeviceRef device) {
+    if (!device) return NO;
+    if (deviceUInt32(device, CFSTR(kIOHIDVendorIDKey)) != kVendorID) return NO;
+    const uint32_t pid = deviceUInt32(device, CFSTR(kIOHIDProductIDKey));
+    return pid == kKeyboardProductID || pid == kControlProductID;
+}
+
+static BOOL isKnownNonExternalDevice(IOHIDDeviceRef device) {
+    if (!device || isShengVirtualDevice(device)) return YES;
+    const uint32_t vid = deviceUInt32(device, CFSTR(kIOHIDVendorIDKey));
+    const uint32_t pid = deviceUInt32(device, CFSTR(kIOHIDProductIDKey));
+    if (vid == 0 && pid == 0) return YES;
+    CFTypeRef productRef = IOHIDDeviceGetProperty(device, CFSTR(kIOHIDProductKey));
+    if (productRef && CFGetTypeID(productRef) == CFStringGetTypeID()) {
+        return CFStringCompare((CFStringRef)productRef,
+                               CFSTR("Offline HID input probe"), 0) == kCFCompareEqualTo;
+    }
+    return NO;
+}
+
+static BOOL validUsage(uint8_t usage) {
+    return usage == 0 || (usage >= 0x04 && usage <= 0xdf);
+}
+
+@interface OPDTouchBridge ()
+- (void)attachControlDevice:(IOHIDDeviceRef)device;
+- (void)detachControlDevice:(IOHIDDeviceRef)device;
+- (void)addExternalKeyboard:(IOHIDDeviceRef)device;
+- (void)removeExternalKeyboard:(IOHIDDeviceRef)device;
+@end
+
+static void controlDeviceMatched(void *context,
+                                 IOReturn result,
+                                 void *sender,
+                                 IOHIDDeviceRef device) {
+    (void)result;
+    (void)sender;
+    OPDTouchBridge *bridge = (__bridge OPDTouchBridge *)context;
+    [bridge attachControlDevice:device];
+}
+
+static void controlDeviceRemoved(void *context,
+                                 IOReturn result,
+                                 void *sender,
+                                 IOHIDDeviceRef device) {
+    (void)result;
+    (void)sender;
+    OPDTouchBridge *bridge = (__bridge OPDTouchBridge *)context;
+    [bridge detachControlDevice:device];
+}
+
+static void keyboardDeviceMatched(void *context,
+                                  IOReturn result,
+                                  void *sender,
+                                  IOHIDDeviceRef device) {
+    (void)result;
+    (void)sender;
+    if (isKnownNonExternalDevice(device)) return;
+    OPDTouchBridge *bridge = (__bridge OPDTouchBridge *)context;
+    [bridge addExternalKeyboard:device];
+}
+
+static void keyboardDeviceRemoved(void *context,
+                                  IOReturn result,
+                                  void *sender,
+                                  IOHIDDeviceRef device) {
+    (void)result;
+    (void)sender;
+    OPDTouchBridge *bridge = (__bridge OPDTouchBridge *)context;
+    [bridge removeExternalKeyboard:device];
+}
+
+@implementation OPDTouchBridge {
+    IOHIDManagerRef _controlManager;
+    IOHIDManagerRef _keyboardManager;
+    IOHIDDeviceRef _controlDevice;
+    dispatch_queue_t _reportQueue;
+    NSMutableSet<NSValue *> *_externalKeyboards;
+    BOOL _hasExternalKeyboard;
+}
+
+@synthesize onTouchScreenEdge = _onTouchScreenEdge;
+
+- (instancetype)init {
+    self = [super init];
+    if (!self) return nil;
+    _reportQueue = dispatch_queue_create(
+        "org.unixnu.sheng-keyboard.hid-report", DISPATCH_QUEUE_SERIAL);
+    _externalKeyboards = [NSMutableSet set];
+    return self;
+}
+
+- (void)dealloc {
+    [self stop];
+}
+
+// OPPO uses mode 1 (direct touch), 2 (mouse), and 4 (trackpad).  Sheng's
+// screen keyboard always consumes the native digitizer directly.
+- (uint32_t)mode {
+    return 1u;
+}
+
+- (BOOL)hasExternalHardwareKeyboard {
+    return _hasExternalKeyboard;
+}
+
+- (void)setTouchMode:(uint32_t)newMode {
+    (void)newMode;
+}
+
+- (void)attachControlDevice:(IOHIDDeviceRef)device {
+    if (!device) return;
+    if (_controlDevice == device) return;
+    if (_controlDevice) CFRelease(_controlDevice);
+    CFRetain(device);
+    _controlDevice = device;
+    (void)IOHIDDeviceOpen(_controlDevice, kIOHIDOptionsTypeNone);
+}
+
+- (void)detachControlDevice:(IOHIDDeviceRef)device {
+    if (!_controlDevice || (_controlDevice != device && device)) return;
+    CFRelease(_controlDevice);
+    _controlDevice = NULL;
+}
+
+- (void)reconnectControlDevice {
+    if (!_controlManager || _controlDevice) return;
+    CFSetRef devices = IOHIDManagerCopyDevices(_controlManager);
+    if (!devices) return;
+    const CFIndex count = CFSetGetCount(devices);
+    if (count > 0) {
+        std::vector<const void *> values(static_cast<size_t>(count), NULL);
+        CFSetGetValues(devices, values.data());
+        if (!values.empty() && values[0]) {
+            [self attachControlDevice:(IOHIDDeviceRef)const_cast<void *>(values[0])];
+        }
+    }
+    CFRelease(devices);
+}
+
+- (void)start {
+    if (!_controlManager) {
+        _controlManager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+        if (_controlManager) {
+            NSDictionary *matching = @{
+                @(kIOHIDVendorIDKey): @(kVendorID),
+                @(kIOHIDProductIDKey): @(kControlProductID),
+            };
+            IOHIDManagerSetDeviceMatching(_controlManager,
+                                          (__bridge CFDictionaryRef)matching);
+            IOHIDManagerRegisterDeviceMatchingCallback(
+                _controlManager, controlDeviceMatched, (__bridge void *)self);
+            IOHIDManagerRegisterDeviceRemovalCallback(
+                _controlManager, controlDeviceRemoved, (__bridge void *)self);
+            IOHIDManagerScheduleWithRunLoop(
+                _controlManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+            (void)IOHIDManagerOpen(_controlManager, kIOHIDOptionsTypeNone);
+        }
+    }
+
+    if (!_keyboardManager) {
+        _keyboardManager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+        if (_keyboardManager) {
+            NSDictionary *matching = @{
+                @(kIOHIDDeviceUsagePageKey): @(0x01),
+                @(kIOHIDDeviceUsageKey): @(0x06),
+            };
+            IOHIDManagerSetDeviceMatching(_keyboardManager,
+                                          (__bridge CFDictionaryRef)matching);
+            IOHIDManagerRegisterDeviceMatchingCallback(
+                _keyboardManager, keyboardDeviceMatched, (__bridge void *)self);
+            IOHIDManagerRegisterDeviceRemovalCallback(
+                _keyboardManager, keyboardDeviceRemoved, (__bridge void *)self);
+            IOHIDManagerScheduleWithRunLoop(
+                _keyboardManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+            (void)IOHIDManagerOpen(_keyboardManager, kIOHIDOptionsTypeNone);
+        }
+    }
+}
+
+- (void)addExternalKeyboard:(IOHIDDeviceRef)device {
+    if (!device) return;
+    [_externalKeyboards addObject:[NSValue valueWithPointer:device]];
+    _hasExternalKeyboard = _externalKeyboards.count > 0;
+}
+
+- (void)removeExternalKeyboard:(IOHIDDeviceRef)device {
+    if (!device) return;
+    NSValue *value = [NSValue valueWithPointer:device];
+    [_externalKeyboards removeObject:value];
+    _hasExternalKeyboard = _externalKeyboards.count > 0;
+}
+
+- (void)stop {
+    if (_controlManager) {
+        IOHIDManagerUnscheduleFromRunLoop(
+            _controlManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+        IOHIDManagerClose(_controlManager, kIOHIDOptionsTypeNone);
+        CFRelease(_controlManager);
+        _controlManager = NULL;
+    }
+    if (_keyboardManager) {
+        IOHIDManagerUnscheduleFromRunLoop(
+            _keyboardManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+        IOHIDManagerClose(_keyboardManager, kIOHIDOptionsTypeNone);
+        CFRelease(_keyboardManager);
+        _keyboardManager = NULL;
+    }
+    if (_controlDevice) {
+        CFRelease(_controlDevice);
+        _controlDevice = NULL;
+    }
+    [_externalKeyboards removeAllObjects];
+    _hasExternalKeyboard = NO;
+}
+
+- (BOOL)sendPacket:(const uint8_t[kPacketLength])packet {
+    if (!_controlDevice) [self reconnectControlDevice];
+    IOHIDDeviceRef device = _controlDevice;
+    if (!device) return NO;
+    CFRetain(device);
+    NSData *payload = [NSData dataWithBytes:packet length:kPacketLength];
+    dispatch_async(_reportQueue, ^{
+        const uint8_t *bytes = static_cast<const uint8_t *>(payload.bytes);
+        IOReturn rc = IOHIDDeviceSetReport(
+            device, kIOHIDReportTypeFeature, kFeatureReportID,
+            bytes, kPacketLength);
+        if (rc != kIOReturnSuccess) {
+            rc = IOHIDDeviceSetReport(
+                device, kIOHIDReportTypeFeature, kFeatureReportID,
+                bytes + 1, kPacketLength - 1);
+        }
+        CFRelease(device);
+    });
+    return YES;
+}
+
+- (uint8_t)finishPacket:(uint8_t[kPacketLength])packet {
+    uint8_t checksum = 0x5a;
+    for (unsigned i = 1; i < kPacketLength - 1; ++i) checksum ^= packet[i];
+    packet[kPacketLength - 1] = checksum;
+    return checksum;
+}
+
+- (BOOL)sendKeyStateMods:(uint8_t)mods
+                    keys:(nullable const uint8_t *)keys
+                   count:(uint32_t)count {
+    uint8_t packet[kPacketLength] = {0};
+    packet[0] = kFeatureReportID;
+    packet[1] = static_cast<uint8_t>((kFeatureVersion << 4) | kOpSetKeyState);
+    packet[2] = mods;
+    if (keys && count > 0) {
+        uint32_t out = 0;
+        for (uint32_t i = 0; i < count && out < 6; ++i) {
+            const uint8_t usage = keys[i];
+            if (!validUsage(usage)) return NO;
+            if (usage != 0 &&
+                std::find(packet + 3, packet + 3 + out, usage) != packet + 3 + out) {
+                return NO;
+            }
+            packet[3 + out++] = usage;
+        }
+    }
+    [self finishPacket:packet];
+    return [self sendPacket:packet];
+}
+
+- (BOOL)clearAllKeys {
+    uint8_t packet[kPacketLength] = {0};
+    packet[0] = kFeatureReportID;
+    packet[1] = static_cast<uint8_t>((kFeatureVersion << 4) | kOpClearAll);
+    [self finishPacket:packet];
+    return [self sendPacket:packet];
+}
+
+- (BOOL)sendConsumerTap:(uint16_t)usage {
+    // The Sheng control report is a strict boot-keyboard 6KRO surface.  The
+    // lock-screen keyboard does not need consumer usages; rejecting them here
+    // keeps malformed packets out of the validated kernel parser.
+    (void)usage;
+    return YES;
+}
+
+- (BOOL)syncLogicalPanelFrame:(NSRect)panelFrame
+                inScreenFrame:(NSRect)screenFrame
+                  rotationDeg:(int32_t)rotationDeg {
+    // Native direct touches already arrive in the NSView; there is no OPPO
+    // sensor-rect to forward.
+    (void)panelFrame;
+    (void)screenFrame;
+    (void)rotationDeg;
+    return YES;
+}
+
+- (BOOL)syncSecondaryLogicalPanelFrame:(NSRect)panelFrame
+                         inScreenFrame:(NSRect)screenFrame
+                           rotationDeg:(int32_t)rotationDeg {
+    (void)panelFrame;
+    (void)screenFrame;
+    (void)rotationDeg;
+    return YES;
+}
+
+- (BOOL)clearDirectTouchRect {
+    return YES;
+}
+
+@end

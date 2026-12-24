@@ -47,13 +47,55 @@ def main():
     (app / "Contents/Resources").mkdir(parents=True)
     sdk = run(["xcrun", "--sdk", "macosx", "--show-sdk-path"]).stdout.strip()
     binary = app / "Contents/MacOS/ShengKeyboard"
+    source_dir = ROOT / "tools/tablet/ShengKeyboard"
+    object_dir = out / ".build"
+    object_dir.mkdir(parents=True)
+    bridge_object = object_dir / "OPDTouchBridge.o"
     run([
         "xcrun", "clang++", "-target", "arm64e-apple-macos26.0", "-isysroot", sdk,
         "-std=c++17", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror",
-        "-framework", "AppKit", "-framework", "CoreGraphics", "-framework", "QuartzCore",
-        "-framework", "IOKit", "-framework", "CoreFoundation",
-        "-Wl,-sectcreate,__CGPreLoginApp,__cgpreloginapp,/dev/null",
-        ROOT / "tools/tablet/ShengKeyboard/main.mm", "-o", binary,
+        "-I", source_dir, "-c", source_dir / "OPDTouchBridge.mm", "-o", bridge_object,
+    ])
+    swift_sources = [
+        source_dir / "OPDInteractionCore.swift",
+        source_dir / "Keyboard/OPDInputSourceManager.swift",
+        source_dir / "Keyboard/OPDKeyboardEngine.swift",
+        source_dir / "Keyboard/OPDKeyboardIPC.swift",
+        source_dir / "Keyboard/OPDQuickTypeEngine.swift",
+        source_dir / "Keyboard/OPDKeyboardLayout.swift",
+        source_dir / "Keyboard/OPDTopBarView.swift",
+        source_dir / "Keyboard/OPDMultiTouchKeyView.swift",
+        source_dir / "Keyboard/OPDLockScreenCore.swift",
+        source_dir / "Keyboard/OPDLockScreenSpace.swift",
+        source_dir / "Keyboard/OPDOwnWindowKeys.swift",
+        source_dir / "Keyboard/OPDLockScreenCoordinator.swift",
+        source_dir / "Keyboard/OPDKeyboardPanel.swift",
+        source_dir / "Keyboard/OPDFocusMonitor.swift",
+        source_dir / "ShengKeyboardMain.swift",
+    ]
+    run([
+        "xcrun", "swiftc", "-parse-as-library", "-swift-version", "5",
+        "-target", "arm64e-apple-macos26.0", "-sdk", sdk, "-O",
+        "-import-objc-header", source_dir / "OPDTouchBridge.h",
+        *[str(path) for path in swift_sources],
+        bridge_object,
+        "-framework", "AppKit",
+        "-framework", "SwiftUI",
+        "-framework", "Combine",
+        "-framework", "QuartzCore",
+        "-framework", "CoreText",
+        "-framework", "CoreGraphics",
+        "-framework", "IOKit",
+        "-framework", "CoreFoundation",
+        "-framework", "Carbon",
+        "-framework", "ApplicationServices",
+        "-framework", "AVFoundation",
+        "-lc++",
+        "-Xlinker", "-sectcreate",
+        "-Xlinker", "__CGPreLoginApp",
+        "-Xlinker", "__cgpreloginapp",
+        "-Xlinker", "/dev/null",
+        "-o", binary,
     ])
     info = {
         "CFBundleDevelopmentRegion": "zh_CN",
