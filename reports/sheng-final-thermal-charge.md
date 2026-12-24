@@ -280,3 +280,94 @@ The keyboard intentionally does not embed OPPO's separate Rime Chinese input
 method, candidate extension, dictation, or third-party emoji panel. It covers
 the password/login screen and native typing surface without adding another
 failing IME process to `LoginWindow`.
+
+## 2026-12-24 lock-screen capsule and persistent B-slot update
+
+This update keeps the previously verified 4 KiB / 8 GiB macOS 27.3
+`26C5035r` kernel and charging stack, and adds the lock-screen edge capsule
+behaviour to the OPPO-derived keyboard addon:
+
+- the capsule is hidden while the lock-screen keyboard is visible;
+- after the user dismisses the keyboard, the capsule remains above the stock
+  lock screen;
+- tapping the capsule requests the lock-screen keyboard again;
+- dragging snaps to the left or right edge and persists through the existing
+  `customCapsuleOrigin` preference;
+- the capsule is hidden on the lock screen only when an external hardware
+  keyboard is connected **and** `silenceOnExternalKeyboard` is enabled;
+- changing that setting refreshes capsule visibility immediately.
+
+Commits:
+
+- `3cb2533e` — keep the edge capsule available on the lock screen
+- `3b234aa3` — merge the Qualcomm A/B slot-success helper
+- HID submodule `ef675f5` — OPPO-style USB boot keyboard report layout
+
+Host verification:
+
+- `python3 scripts/check-sheng-keyboard-host.py` — PASS
+- `python3 drivers/ShengHidInput/test_virtual_keyboard.py` — PASS
+- `python3 drivers/ShengHidInput/test_touch_send.py` — PASS
+- `python3 scripts/check-sleep-notifier-host.py` — PASS
+- `SHENG_NO_SANITIZE=1 python3 scripts/check-charge-thermal-host.py` — PASS
+- `python3 scripts/check-sheng-repairs.py` — PASS
+- `python3 package/linux-log/check-slotctl-host.py` — PASS
+
+Artifact directory:
+`/Volumes/Untitled/sheng-local-build-20261222/artifacts/lock-screen-keyboard-capsule-20261224`
+
+- Persisted boot image: `boot-8gb-4k-keyboard-capsule.img`
+  - bytes: 71,671,808
+  - SHA-256:
+    `0dc0930b471151f93a2c2225d2d23cefa65c095209e2206579de33d40ed0f974`
+- Pre-flash `boot_b` backup:
+  `preflash-backup/boot_b-before-capsule.img`
+  - SHA-256:
+    `bf9faac2670f5224c1a2fb8b223fb4b9aa5d1e8e5ecd7f9eb7224fe581b395b9`
+- Source kernel SHA-256:
+  `4b10076b0b6d5b8ebb5697632a1cd20c91a4a8394ab1f931feed0198e0035070`
+- Payload FAT `kernel.macho` read-back SHA-256:
+  `b30e777c19ce4fbc5ea8494bc5ad283931c52e9165c579c814dd237f12fdd274`
+- Payload FAT keyboard addon SHA-256:
+  `d624eacb084236827a8917619d1df6a4b0beef5e8b7ae853278c859f2f736774`
+- Payload FAT trust cache SHA-256:
+  `98a97a0dbbcc0aa518884edaad94f0e27383d904fa7eae47a668d26e20a0d95f`
+- Payload FAT preserved Data seed SHA-256:
+  `05d8b9a52a096236366173985a4db65adcee56468ed19225e70ed4164ff8cecf`
+- UEFI FD SHA-256:
+  `edac994e1edb1e682cf399c25adedbfa47ebc96af55950d169a5c68a6480013f`
+- Payload main boot args include `offline-key-events=1`,
+  `offline-hid-input=1`, and `virtual-keyboard=1`; the default boot entry
+  does not contain `data-reset`.
+
+The new image was first booted temporarily with `fastboot boot`; the user
+confirmed all four lock-screen capsule behaviours before persistence. It was
+then written only to `boot_b`. `fastboot flash boot_b` reset the Qualcomm A/B
+metadata to `slot-successful:b=no` and `slot-retry-count:b=7`, reproducing the
+seven-reboot Fastboot failure mode. With the tablet temporarily on slot A's
+installed TWRP, the static helpers in `slot-helpers/` were run:
+
+```text
+ufs-bootlun 1 -> 2 verified
+slotctl --activate-b-success /dev/block/sde
+boot_a attrs=0x0032000000000000 priority=2 active=0 retry=6 success=0 unbootable=0
+boot_b attrs=0x007f000000000000 priority=3 active=1 retry=7 success=1 unbootable=0
+primary and backup GPT verified
+```
+
+Both GPT entry-array CRCs were `0x41f85850`; the post-write primary/backup
+header CRCs were `0x50cf3c25` / `0x05feb612`. Returning to Fastboot and querying
+the bootloader directly reported:
+
+```text
+current-slot: b
+slot-successful:b: yes
+slot-unbootable:b: no
+slot-retry-count:b: 7
+```
+
+The tablet was then booted from `boot_b`; Fastboot and TWRP ADB both
+disconnected normally. The Qualcomm success bit is now set in both GPT copies,
+so ABL must stop decrementing the B-slot retry counter and select B on
+subsequent cold boots. Repeated cold-boot acceptance remains to be confirmed
+after the user performs the final reboot cycle.

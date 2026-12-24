@@ -75,3 +75,20 @@ Observed on the tablet on 2026-12-22 from TWRP recovery (current slot A,
 priority 2, `boot_b` active 1 priority 3 retry 7 success 1 unbootable 0, UFS
 boot LUN 2, and matching primary/backup GPT CRCs. After reboot the tablet
 reached the installed macOS desktop without a cable or Fastboot return.
+
+Repeated on 2026-12-24 after flashing the lock-screen-capsule image:
+`fastboot flash boot_b` again cleared `slot-successful:b` and reset
+`slot-retry-count:b` to 7. Booting the installed TWRP in `boot_a`, selecting
+UFS boot LUN 2 with `ufs-bootlun`, and running
+`slotctl --activate-b-success /dev/block/sde` restored:
+
+```text
+boot_b: priority=3 active=1 retry=7 success=1 unbootable=0
+boot_a: priority=2 active=0 retry=6 success=0 unbootable=0
+ufs-bootlun: boot_lun=2
+```
+
+After rebooting to Fastboot, `getvar` reported `current-slot: b`,
+`slot-successful:b: yes`, `slot-unbootable:b: no`, and
+`slot-retry-count:b: 7`. The bootloader-visible state is authoritative and
+prevents ABL from consuming the seven-boot counter.
