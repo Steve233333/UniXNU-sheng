@@ -1022,7 +1022,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             applyEffectiveAppearance()
         }
     }
-    @Published var showEdgeCapsule: Bool = false {
+    @Published var showEdgeCapsule: Bool = true {
         didSet {
             UserDefaults.standard.set(showEdgeCapsule, forKey: Self.prefKeyCapsule)
             updateEdgeCapsuleVisibility()
@@ -1042,6 +1042,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     @Published var silenceOnExternalKeyboard: Bool = true {
         didSet {
             UserDefaults.standard.set(silenceOnExternalKeyboard, forKey: Self.prefKeyExtSilence)
+            updateEdgeCapsuleVisibility()
         }
     }
     @Published var keySoundEnabled: Bool = true {
@@ -1895,7 +1896,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         panel.ignoresMouseEvents = true
         keyView.suspendAudio()
         sendIMEKeyboardState()
-        updateEdgeCapsuleAppearance()
+        updateEdgeCapsuleVisibility()
         onVisibilityChanged?(false)
         if manual { onManualDismiss?() }
 
@@ -2472,7 +2473,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     // Auto-hides while the keyboard panel itself is visible so it never overlaps keys.
     // -------------------------------------------------------------------------
     private func updateEdgeCapsuleVisibility() {
-        if !showEdgeCapsule || isVisible || isLockScreenActive {
+        if !showEdgeCapsule || isVisible ||
+            (isLockScreenActive && silenceOnExternalKeyboard &&
+             (bridge?.hasExternalHardwareKeyboard ?? false)) {
             edgeCapsulePanel?.orderOut(nil)
             syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
             return
@@ -2525,6 +2528,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         updateEdgeCapsuleAppearance()
         edgeCapsulePanel?.orderFrontRegardless()
+        if isLockScreenActive, let cp = edgeCapsulePanel {
+            _ = lockScreenSpace.raise([cp])
+        }
         syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
     }
 
@@ -2539,7 +2545,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     private func updateEdgeCapsuleAppearance() {
-        if !showEdgeCapsule || isVisible {
+        if !showEdgeCapsule || isVisible ||
+            (isLockScreenActive && silenceOnExternalKeyboard &&
+             (bridge?.hasExternalHardwareKeyboard ?? false)) {
             edgeCapsulePanel?.orderOut(nil)
             return
         }
@@ -2548,6 +2556,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         edgeCapsuleHost?.rootView = OPDEdgeCapsuleView(isKeyboardVisible: isVisible, isDark: effectiveDark)
         if edgeCapsulePanel?.isVisible == false {
             edgeCapsulePanel?.orderFrontRegardless()
+        }
+        if isLockScreenActive, let cp = edgeCapsulePanel {
+            _ = lockScreenSpace.raise([cp])
         }
     }
 }

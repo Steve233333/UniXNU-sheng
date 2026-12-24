@@ -86,6 +86,10 @@ for marker in (
     "OPDDoubleTapDetector",
     "OPDLockScreenKeyboardPolicy(waitsForTouch: false)",
     "isSecureInput: true",
+    "showEdgeCapsule: Bool = true",
+    "lockScreenSpace.raise([cp])",
+    "isLockScreenActive && silenceOnExternalKeyboard",
+    "UserDefaults.standard.set(silenceOnExternalKeyboard, forKey: Self.prefKeyExtSilence)\n            updateEdgeCapsuleVisibility()",
 ):
     if marker not in swift:
         raise SystemExit(f"FAIL: OPPO keyboard core missing {marker!r}")
