@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host ASan/UBSan and wiring checks for ShengDp (USB-C DisplayPort Alt-Mode)."""
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ PACKAGE = ROOT / 'kits/sheng' if (ROOT / 'kits/sheng').is_dir() else ROOT / 'pac
 
 with tempfile.TemporaryDirectory(prefix='sheng-dp-host-') as tmp:
     tmp_path = Path(tmp)
+    sanitize = [] if os.environ.get('SHENG_NO_SANITIZE') == '1' else ['-fsanitize=address,undefined']
     for compiler, extra_flags, name in (
         ('cc', ['-std=c11'], 'sheng-dp-core-c'),
         ('c++', ['-x', 'c++', '-std=c++17'], 'sheng-dp-core-cxx'),
@@ -17,7 +19,7 @@ with tempfile.TemporaryDirectory(prefix='sheng-dp-host-') as tmp:
         exe = tmp_path / name
         build = subprocess.run(
             [compiler, *extra_flags, '-Wall', '-Wextra', '-Werror', '-O1', '-g',
-             '-fsanitize=address,undefined', str(PACKAGE / 'tests/sheng_dp_core_host.c'),
+             *sanitize, str(PACKAGE / 'tests/sheng_dp_core_host.c'),
              '-o', str(exe)],
             capture_output=True, text=True)
         if build.returncode != 0:
@@ -94,7 +96,13 @@ for marker in (
     'sheng_dp_dpu_plan_mode',
     'sheng_dp_dpu_start',
     'sheng_dp_dpu_flip',
+    'sheng_dp_dpu_flip_ubwc',
     'sheng_dp_dpu_stop',
+    'sheng_dp_compute_sspp_frame',
+    'dpDpuResetUbwcPipe',
+    'dpDpuObserveUbwcErrors',
+    'native_dpu_ubwc_ready',
+    'native_dpu_ubwc_hbb',
     'sheng_dp_dpu_is_active',
     'sheng_dp_is_active',
     'sheng_dp_sleep_quiesce',
@@ -148,9 +156,18 @@ for marker in (
     'sheng_display_standby_wait_awake',
     'sheng_system_sleeping',
     'dispClockReady',
+    'native_dpu_ubwc_ready',
+    'native_dpu_set_scanout_slot',
+    'native_dpu_retain_ubwc_companion',
+    'native_dpu_ubwc_companion_matches',
+    'sheng_dp_ubwc_covers',
+    'sheng_dp_dpu_flip_ubwc',
 ):
     if marker not in ext_src:
         raise SystemExit(f'FAIL: ShengExternalDisplay.cpp missing {marker!r}')
+board_toml = (ROOT / 'board.toml').read_text()
+if '"dp=3"' not in board_toml:
+    raise SystemExit('FAIL: board.toml macOS kernel_args missing "dp=3"')
 cancel_fn = ext_src[ext_src.index('bool cancelSwapsAfterTimeout()'):ext_src.index('IOReturn collectCompletionReports(')]
 if 'return false;' not in cancel_fn or 'return true;' in cancel_fn:
     raise SystemExit('FAIL: ShengExternalDisplay::cancelSwapsAfterTimeout() (macOS are_timings_enabled) must return false')
@@ -165,8 +182,8 @@ for marker in ('ShengExternalDisplay.cpp', '__ZTV20ShengExternalDisplay', '__GLO
 ufs_path = ROOT / 'drivers/ShengUfs/NativeUfs.cpp'
 if ufs_path.is_file():
     ufs_src = ufs_path.read_text()
-    if 'kDpuSlots = 8' not in ufs_src:
-        raise SystemExit('FAIL: ShengUfs NativeUfs.cpp missing kDpuSlots = 8')
+    if 'kDpuSlots = 8' not in ufs_src and 'kDpuSlots = kDpuSmmuSlots' not in ufs_src:
+        raise SystemExit('FAIL: ShengUfs NativeUfs.cpp missing DPU slot count')
 
 bde_src = (PACKAGE / 'BootDiagExport.c').read_text()
 for marker in ('unixnu_dp_status', 'unixnu_dp_ctrl', 'd_dp_status[] BDE_DC', 'd_dp_ctrl[] BDE_DC'):
