@@ -101,7 +101,7 @@ for forbidden in (
         raise SystemExit(f"FAIL: old or unsupported keyboard marker remains: {forbidden!r}")
 
 for marker in (
-    "kKeyboardProductID = 0x6f01",
+    "kKeyboardProductID = 0x0001",
     "kControlProductID = 0x6f02",
     "kFeatureReportID = 7",
     "kFeatureVersion = 1",
@@ -116,8 +116,8 @@ for marker in (
     "clearAllKeys",
     "hasExternalHardwareKeyboard",
     "logBridgeEvent(",
-    "Offline HID input probe",
-    "_directDevice",
+    "kKeyboardVendorID = 0x0627",
+    "_diagOK",
     "diagnosticSummary",
 ):
     if marker not in bridge:

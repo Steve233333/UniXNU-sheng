@@ -15,8 +15,9 @@
 #include <unistd.h>
 
 static constexpr uint16_t kVendorID = 0x2717;
-static constexpr uint16_t kKeyboardProductID = 0x6f01;
 static constexpr uint16_t kControlProductID = 0x6f02;
+static constexpr uint16_t kKeyboardVendorID = 0x0627;
+static constexpr uint16_t kKeyboardProductID = 0x0001;
 static constexpr uint8_t kFeatureReportID = 7;
 static constexpr uint8_t kFeatureVersion = 1;
 static constexpr uint8_t kOpSetKeyState = 1;
@@ -44,9 +45,10 @@ static uint32_t deviceUInt32(IOHIDDeviceRef device, CFStringRef key) {
 
 static BOOL isShengVirtualDevice(IOHIDDeviceRef device) {
     if (!device) return NO;
-    if (deviceUInt32(device, CFSTR(kIOHIDVendorIDKey)) != kVendorID) return NO;
+    const uint32_t vid = deviceUInt32(device, CFSTR(kIOHIDVendorIDKey));
     const uint32_t pid = deviceUInt32(device, CFSTR(kIOHIDProductIDKey));
-    return pid == kKeyboardProductID || pid == kControlProductID;
+    if (vid == kVendorID && pid == kControlProductID) return YES;
+    return vid == kKeyboardVendorID && pid == kKeyboardProductID;
 }
 
 static BOOL isKnownNonExternalDevice(IOHIDDeviceRef device) {
@@ -69,8 +71,6 @@ static BOOL validUsage(uint8_t usage) {
 @interface OPDTouchBridge ()
 - (void)attachControlDevice:(IOHIDDeviceRef)device;
 - (void)detachControlDevice:(IOHIDDeviceRef)device;
-- (void)attachDirectDevice:(IOHIDDeviceRef)device;
-- (void)detachDirectDevice:(IOHIDDeviceRef)device;
 - (void)addExternalKeyboard:(IOHIDDeviceRef)device;
 - (void)removeExternalKeyboard:(IOHIDDeviceRef)device;
 @end
@@ -93,26 +93,6 @@ static void controlDeviceRemoved(void *context,
     (void)sender;
     OPDTouchBridge *bridge = (__bridge OPDTouchBridge *)context;
     [bridge detachControlDevice:device];
-}
-
-static void directDeviceMatched(void *context,
-                                IOReturn result,
-                                void *sender,
-                                IOHIDDeviceRef device) {
-    (void)result;
-    (void)sender;
-    OPDTouchBridge *bridge = (__bridge OPDTouchBridge *)context;
-    [bridge attachDirectDevice:device];
-}
-
-static void directDeviceRemoved(void *context,
-                                IOReturn result,
-                                void *sender,
-                                IOHIDDeviceRef device) {
-    (void)result;
-    (void)sender;
-    OPDTouchBridge *bridge = (__bridge OPDTouchBridge *)context;
-    [bridge detachDirectDevice:device];
 }
 
 static void keyboardDeviceMatched(void *context,
@@ -138,17 +118,15 @@ static void keyboardDeviceRemoved(void *context,
 
 @implementation OPDTouchBridge {
     IOHIDManagerRef _controlManager;
-    IOHIDManagerRef _directManager;
     IOHIDManagerRef _keyboardManager;
     IOHIDDeviceRef _controlDevice;
-    IOHIDDeviceRef _directDevice;
     dispatch_queue_t _reportQueue;
     NSLock *_diagLock;
     NSInteger _diagOpenControl;
-    NSInteger _diagOpenDirect;
     NSInteger _diagSent;
+    NSInteger _diagOK;
+    NSInteger _diagErr;
     NSInteger _diagLastRC;
-    NSInteger _diagUsedDirect;
     NSMutableSet<NSValue *> *_externalKeyboards;
     BOOL _hasExternalKeyboard;
 }
@@ -162,7 +140,6 @@ static void keyboardDeviceRemoved(void *context,
         "org.unixnu.sheng-keyboard.hid-report", DISPATCH_QUEUE_SERIAL);
     _diagLock = [[NSLock alloc] init];
     _diagOpenControl = NSNotFound;
-    _diagOpenDirect = NSNotFound;
     _externalKeyboards = [NSMutableSet set];
     return self;
 }
@@ -207,28 +184,6 @@ static void keyboardDeviceRemoved(void *context,
     [_diagLock unlock];
 }
 
-- (void)attachDirectDevice:(IOHIDDeviceRef)device {
-    if (!device) return;
-    if (_directDevice == device) return;
-    if (_directDevice) CFRelease(_directDevice);
-    CFRetain(device);
-    _directDevice = device;
-    IOReturn rc = IOHIDDeviceOpen(_directDevice, kIOHIDOptionsTypeNone);
-    logBridgeEvent("hid-direct-open-rc", rc);
-    [_diagLock lock];
-    _diagOpenDirect = rc;
-    [_diagLock unlock];
-}
-
-- (void)detachDirectDevice:(IOHIDDeviceRef)device {
-    if (!_directDevice || (_directDevice != device && device)) return;
-    CFRelease(_directDevice);
-    _directDevice = NULL;
-    [_diagLock lock];
-    _diagOpenDirect = NSNotFound;
-    [_diagLock unlock];
-}
-
 - (void)reconnectControlDevice {
     if (!_controlManager || _controlDevice) return;
     CFSetRef devices = IOHIDManagerCopyDevices(_controlManager);
@@ -261,24 +216,6 @@ static void keyboardDeviceRemoved(void *context,
             IOHIDManagerScheduleWithRunLoop(
                 _controlManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
             (void)IOHIDManagerOpen(_controlManager, kIOHIDOptionsTypeNone);
-        }
-    }
-
-    if (!_directManager) {
-        _directManager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
-        if (_directManager) {
-            NSDictionary *matching = @{
-                @(kIOHIDProductKey): @"Offline HID input probe",
-            };
-            IOHIDManagerSetDeviceMatching(_directManager,
-                                          (__bridge CFDictionaryRef)matching);
-            IOHIDManagerRegisterDeviceMatchingCallback(
-                _directManager, directDeviceMatched, (__bridge void *)self);
-            IOHIDManagerRegisterDeviceRemovalCallback(
-                _directManager, directDeviceRemoved, (__bridge void *)self);
-            IOHIDManagerScheduleWithRunLoop(
-                _directManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
-            (void)IOHIDManagerOpen(_directManager, kIOHIDOptionsTypeNone);
         }
     }
 
@@ -323,13 +260,6 @@ static void keyboardDeviceRemoved(void *context,
         CFRelease(_controlManager);
         _controlManager = NULL;
     }
-    if (_directManager) {
-        IOHIDManagerUnscheduleFromRunLoop(
-            _directManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
-        IOHIDManagerClose(_directManager, kIOHIDOptionsTypeNone);
-        CFRelease(_directManager);
-        _directManager = NULL;
-    }
     if (_keyboardManager) {
         IOHIDManagerUnscheduleFromRunLoop(
             _keyboardManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
@@ -341,60 +271,38 @@ static void keyboardDeviceRemoved(void *context,
         CFRelease(_controlDevice);
         _controlDevice = NULL;
     }
-    if (_directDevice) {
-        CFRelease(_directDevice);
-        _directDevice = NULL;
-    }
     [_externalKeyboards removeAllObjects];
     _hasExternalKeyboard = NO;
 }
 
 - (BOOL)sendPacket:(const uint8_t[kPacketLength])packet {
-    if (!_controlDevice && !_directDevice) [self reconnectControlDevice];
-    IOHIDDeviceRef primary = _directDevice ?: _controlDevice;
-    if (!primary) return NO;
-    IOHIDDeviceRef fallback =
-        (_directDevice && _controlDevice && _directDevice != _controlDevice)
-            ? _controlDevice
-            : NULL;
-    const NSInteger usedDirect = (_directDevice && primary == _directDevice) ? 1 : 0;
-    CFRetain(primary);
-    if (fallback) CFRetain(fallback);
+    if (!_controlDevice) [self reconnectControlDevice];
+    IOHIDDeviceRef device = _controlDevice;
+    if (!device) return NO;
+    CFRetain(device);
     NSData *payload = [NSData dataWithBytes:packet length:kPacketLength];
     __weak OPDTouchBridge *weakSelf = self;
     dispatch_async(_reportQueue, ^{
         OPDTouchBridge *strongSelf = weakSelf;
         const uint8_t *bytes = static_cast<const uint8_t *>(payload.bytes);
         IOReturn rc = IOHIDDeviceSetReport(
-            primary, kIOHIDReportTypeFeature, kFeatureReportID,
+            device, kIOHIDReportTypeFeature, kFeatureReportID,
             bytes, kPacketLength);
         if (rc != kIOReturnSuccess) {
             rc = IOHIDDeviceSetReport(
-                primary, kIOHIDReportTypeFeature, kFeatureReportID,
+                device, kIOHIDReportTypeFeature, kFeatureReportID,
                 bytes + 1, kPacketLength - 1);
-        }
-        NSInteger effectiveUsedDirect = usedDirect;
-        if (rc != kIOReturnSuccess && fallback) {
-            effectiveUsedDirect = 0;
-            rc = IOHIDDeviceSetReport(
-                fallback, kIOHIDReportTypeFeature, kFeatureReportID,
-                bytes, kPacketLength);
-            if (rc != kIOReturnSuccess) {
-                rc = IOHIDDeviceSetReport(
-                    fallback, kIOHIDReportTypeFeature, kFeatureReportID,
-                    bytes + 1, kPacketLength - 1);
-            }
         }
         if (rc != kIOReturnSuccess) logBridgeEvent("hid-set-report-rc", rc);
         if (strongSelf) {
             [strongSelf->_diagLock lock];
             strongSelf->_diagSent += 1;
+            if (rc == kIOReturnSuccess) strongSelf->_diagOK += 1;
+            else strongSelf->_diagErr += 1;
             strongSelf->_diagLastRC = rc;
-            strongSelf->_diagUsedDirect = effectiveUsedDirect;
             [strongSelf->_diagLock unlock];
         }
-        if (fallback) CFRelease(fallback);
-        CFRelease(primary);
+        CFRelease(device);
     });
     return YES;
 }
@@ -471,27 +379,23 @@ static void keyboardDeviceRemoved(void *context,
 
 - (NSString *)diagnosticSummary {
     long openControl = NSNotFound;
-    long openDirect = NSNotFound;
     long sent = 0;
+    long ok = 0;
+    long err = 0;
     long lastRC = 0;
-    long usedDirect = 0;
     [_diagLock lock];
     openControl = _diagOpenControl;
-    openDirect = _diagOpenDirect;
     sent = _diagSent;
+    ok = _diagOK;
+    err = _diagErr;
     lastRC = _diagLastRC;
-    usedDirect = _diagUsedDirect;
     [_diagLock unlock];
     NSString *controlState = _controlDevice
         ? [NSString stringWithFormat:@"Y(%ld)", openControl]
         : @"N";
-    NSString *directState = _directDevice
-        ? [NSString stringWithFormat:@"Y(%ld)", openDirect]
-        : @"N";
-    NSString *route = usedDirect == 1 ? @"direct" : @"control";
     return [NSString stringWithFormat:
-        @"HID ctrl=%@ direct=%@ tx=%ld rc=%ld route=%@",
-        controlState, directState, sent, lastRC, route];
+        @"HID ctrl=%@ tx=%ld ok=%ld err=%ld last=%ld",
+        controlState, sent, ok, err, lastRC];
 }
 
 @end

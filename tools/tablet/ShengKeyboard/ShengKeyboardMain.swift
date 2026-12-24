@@ -49,9 +49,9 @@ final class ShengKeyboardDiagnosticHUD {
         label.stringValue = text
         let screen = NSScreen.main ?? NSScreen.screens.first
         let sf = screen?.frame ?? NSRect(x: 0, y: 0, width: 1600, height: 900)
-        let width = min(640, max(300, sf.width - 24))
+        let width = min(480, max(300, sf.width - 24))
         panel.setFrame(
-            NSRect(x: round(sf.midX - width * 0.5), y: round(sf.maxY - 42),
+            NSRect(x: round(sf.minX + 12), y: round(sf.maxY - 42),
                    width: width, height: 30),
             display: false
         )
