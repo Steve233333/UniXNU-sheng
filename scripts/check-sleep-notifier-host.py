@@ -28,7 +28,7 @@ for name in CLIENTS:
         errors.append(f"{name}: missing kernel-priority sleep/wake interest")
 
 bootargs = (ROOT / "board.toml").read_text()
-for value in ('"disp-standby=3"', '"native-ufs-ah8=10"'):
+for value in ('"disp-standby=3"', '"native-ufs-ah8=10"', '"virtual-keyboard=1"'):
     if value not in bootargs:
         errors.append(f"board.toml: missing {value} in the macOS kernel arguments")
 
