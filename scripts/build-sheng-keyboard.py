@@ -80,8 +80,8 @@ def main():
     shutil.copyfile(ROOT / "tools/tablet/ShengKeyboard/org.unixnu.sheng-keyboard.plist", job)
     job.chmod(0o644)
     files = {
-        "apps/ShengKeyboard.app/Contents/Info.plist": hashlib.sha256((app / "Contents/Info.plist").read_bytes()).hexdigest(),
-        "apps/ShengKeyboard.app/Contents/MacOS/ShengKeyboard": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "Applications/ShengKeyboard.app/Contents/Info.plist": hashlib.sha256((app / "Contents/Info.plist").read_bytes()).hexdigest(),
+        "Applications/ShengKeyboard.app/Contents/MacOS/ShengKeyboard": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "Library/LaunchAgents/org.unixnu.sheng-keyboard.plist": hashlib.sha256(job.read_bytes()).hexdigest(),
     }
     report = {"target": "macos27", "pagesize": args.pagesize, "cdhash": digest,
@@ -95,7 +95,7 @@ def main():
         if not helper.is_file():
             raise SystemExit(f"UniXNU addon helper not found: {helper}")
         with tempfile.TemporaryDirectory(prefix="sheng-keyboard-addon-", dir="/tmp") as stage:
-            staged_app = Path(stage) / "apps/ShengKeyboard.app"
+            staged_app = Path(stage) / "Applications/ShengKeyboard.app"
             shutil.copytree(app, staged_app)
             (staged_app / "Contents/MacOS/ShengKeyboard").chmod(0o755)
             (staged_app / "Contents/Info.plist").chmod(0o644)
@@ -103,10 +103,10 @@ def main():
             staged_agent.parent.mkdir(parents=True)
             shutil.copyfile(job, staged_agent)
             staged_agent.chmod(0o644)
-            staged_apps = Path(stage) / "apps"
+            staged_apps = Path(stage) / "Applications"
             staged_agents = Path(stage) / "Library/LaunchAgents"
             run(["python3", helper, args.addon_in, args.addon_out,
-                 "apps", staged_apps, "Library/LaunchAgents", staged_agents])
+                 "Applications", staged_apps, "Library/LaunchAgents", staged_agents])
         report["addon_in_sha256"] = hashlib.sha256(args.addon_in.read_bytes()).hexdigest()
         report["addon_out_sha256"] = hashlib.sha256(args.addon_out.read_bytes()).hexdigest()
     if bool(args.trust_in) != bool(args.trust_out):

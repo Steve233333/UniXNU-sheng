@@ -22,6 +22,7 @@ extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_power_key_allocate(void) __attribute__((weak_import));
 extern "C" IOService *native_hid_virtual_keyboard_allocate(void) __attribute__((weak_import));
+extern "C" IOService *native_hid_virtual_keyboard_control_allocate(void) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" void sheng_als_hid_static_init(void) __asm__("__GLOBAL__sub_I_ShengAlsHidService.cpp") __attribute__((weak_import));
 extern "C" IOService *sheng_als_hid_allocate(void) __attribute__((weak_import));
@@ -290,6 +291,16 @@ void native_hid_input_probe(void) {
                         if(!vkStarted && vkbd) {
                             if(vkAttached)vkbd->detach(resource);
                             OSSafeReleaseNULL(vkbd);
+                        }
+                        if(vkStarted && native_hid_virtual_keyboard_control_allocate) {
+                            IOService *vkctl=native_hid_virtual_keyboard_control_allocate();
+                            bool vkCtlAttached=vkctl && vkctl->metaCast("IOHIDDevice") && vkctl->init() &&
+                                               vkctl->attach(resource);
+                            bool vkCtlStarted=vkCtlAttached && vkctl->start(resource);
+                            if(!vkCtlStarted && vkctl) {
+                                if(vkCtlAttached)vkctl->detach(resource);
+                                OSSafeReleaseNULL(vkctl);
+                            }
                         }
                     }
 #if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
