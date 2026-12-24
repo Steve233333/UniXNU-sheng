@@ -30,6 +30,8 @@ for marker in (
     "SLSSpaceAddWindowsAndRemoveFromSpaces",
     "IOHIDDeviceSetReport",
     "kFeatureReportID = 7",
+    "kProductID = 0x6f02",
+    "kKeyboardProductID = 0x6f01",
     "SKSetFeatureReport",
     "kOpClearAll",
     "canBecomeVisibleWithoutLogin",

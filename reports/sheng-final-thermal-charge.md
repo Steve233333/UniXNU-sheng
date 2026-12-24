@@ -154,3 +154,129 @@ The next step is validation of the persistent `boot_b` image:
 Hardware and charger/cable limits still apply. A plain HVDCP source cannot use
 the Xiaomi 6 A MiPPS path, and unverified PPS remains limited by the stock ADSP
 policy. No 40/65/120 W result is claimed without measurement.
+
+## Lock-screen keyboard and deep-sleep charging follow-up
+
+Date: 2026-12-24
+
+Branch: `codex/sheng-final-thermal-charge`
+
+### Changes
+
+- `ShengSleep` now keeps the ADSP IPCC charger doorbell (SPI 229, INTID 261)
+  armed as a deep-platform-sleep wake source alongside the lid and power key.
+  A cable event can therefore wake the AP for an ADSP refresh and gauge/contract
+  authentication instead of remaining stuck with the pre-sleep charger state.
+  The ADSP wake does not itself claim user activity; configured Wake On AC still
+  applies once `ShengBattery` confirms the power change.
+- `ShengKeyboard` is now a signed arm64e `__CGPreLoginApp` app installed at
+  `/Applications/ShengKeyboard.app`, with a resident LaunchAgent for both
+  `Aqua` and `LoginWindow` sessions. The earlier `apps/` addon prefix was wrong:
+  the macOS addon writer materializes `Applications/` and `Library/` directly
+  onto the Data volume, so the old image could never have launched the app.
+- The keyboard provides separate letters, numbers and symbols layers, Shift
+  with double-tap Caps Lock, held/sticky Ctrl/Option/Command modifiers, key
+  flicks, touch-up rollover via direct touches, backspace/return/space, clear
+  field (`Cmd+A`, Backspace), and responsive floating/split layouts. It uses a
+  SkyLight space at the loginwindow notification-center absolute level and a
+  1500-level non-activating panel with `canBecomeVisibleWithoutLogin`, so the
+  stock password sheet cannot cover it.
+- A `LoginWindow`-domain launchd instance and an Aqua user instance are
+  distinguished by EUID and console session state. The loginwindow copy stays
+  hidden behind an active Aqua user and returns when loginwindow owns the
+  console. An external hardware keyboard hides the on-screen panel; the board's
+  own Offline HID input probe is excluded from that detection.
+- Control input is isolated from the keyboard HID device:
+  - `2717:6f01` is the kernel virtual boot keyboard.
+  - `2717:6f02` is a vendor Usage Page `0xFF00` Feature Report 7 device.
+  - The app talks only to `6f02`, so neither `loginwindow` nor an Aqua process
+    needs Input Monitoring, Accessibility, or root TCC approval. The driver
+    validates checksum, version, opcode, usages, duplicate keys and zeroes, then
+    drives the `6f01` boot keyboard on its own work loop. Its 3-second watchdog
+    releases stuck keys.
+- `ShengBattery` still holds the `org.unixnu.driver.ShengBattery.charging`
+  assertion only after live pump telemetry proves delivery, and
+  `registerPrioritySleepWakeInterest` remains the only sleep notifier for the
+  board clients so Full-to-DarkWake cannot be mistaken for deep sleep.
+
+### Host and package verification
+
+- `python3 scripts/check-sheng-keyboard-host.py`: PASS (arm64e app, signed
+  pre-login section, `Applications/` + `Library/LaunchAgents/` addon entries and
+  modes).
+- `python3 drivers/ShengHidInput/test_virtual_keyboard.py`: PASS (boot keyboard
+  and vendor control descriptors, validation, forwarding and watchdog).
+- `python3 drivers/ShengHidInput/test_touch_send.py`: PASS.
+- `cc -std=c11 -Wall -Wextra -Werror -O1 package/tests/sheng_sleep_host.c`:
+  PASS, 468 checks (the ASan invocation hung on the build host, matching the
+  existing host-ASan limitation noted above; the non-ASan binary passed).
+- `SHENG_NO_SANITIZE=1 python3 scripts/check-charge-thermal-host.py`: PASS, 114
+  charging architecture checks, C++17 header check, 22 `ShengBattery.cpp`
+  contract checks.
+- `python3 scripts/check-sheng-repairs.py`: PASS, battery manager 19,284 checks,
+  468 sleep checks, 71 lid/clamshell checks, 110 Wi-Fi scan-policy checks, UVC,
+  dual-camera worker and 6 host suites.
+- `python3 scripts/check-sleep-notifier-host.py`: PASS.
+- Full macOS 27.3 `26C5035r`, 4 KiB CPU / 8 GiB kernel compile and prelink:
+  PASS.
+- Payload FAT built and internally round-tripped by `unixnu bootimg`: PASS.
+  Direct read-back from the payload FAT confirmed:
+  - `kernel.macho` SHA-256:
+    `4bcf1c14e8ee5e8f662c00efae5e8577c6138ab8838671c5024770e9fa6ab364`
+  - embedded (entry-probed + sealed) kernel SHA-256:
+    `9a45574849fe7500cbf17c966a6e49b914590f5f6ded7367860d2dca4c4a13aa`
+  - payload FAT SHA-256:
+    `edf816749c81b8de2b0b7b2290064594bf802da4219556bbb751d55334c820fb`
+  - runtime addon SHA-256:
+    `975cc8b833ff8baca5cf6cfcee6ca668be23c6e7d09ca3486d3bc8e6bf045876`
+  - owner trust bundle SHA-256:
+    `3217c62eb0c70a280486a7e027f3d9e170f0c1867b230457dff60cc30085b33d`
+  - preserved Data seed SHA-256:
+    `05d8b9a52a096236366173985a4db65adcee56468ed19225e70ed4164ff8cecf`
+  - `ShengKeyboard` CDHash:
+    `a2c4177339c200ce198d2578709e8251e4048b33`
+
+### Artifacts
+
+Directory:
+`/Volumes/Untitled/sheng-local-build-20261222/artifacts/lock-screen-keyboard-sleep-20261224`
+
+- Boot image: `boot-8gb-4k-keyboard-sleep.img`
+  - bytes: 71,163,904
+  - SHA-256:
+    `4ac258b6424f62655d16a912b2e7ddfe4c2f4d468c2251956b28c247633e0033`
+- `boot.json`: present, header v4, 256 MiB decoded payload, UEFI FD SHA-256
+  `edac994e1edb1e682cf399c25adedbfa47ebc96af55950d169a5c68a6480013f`
+- Runtime addon:
+  `runtime/sheng-keyboard-addon.bin`
+- Trust bundle:
+  `runtime/sheng-keyboard-trust.bundle`
+- Keyboard build report and app:
+  `keyboard-app/report.json`, `keyboard-app/ShengKeyboard.app`
+
+### Hardware status
+
+No `fastboot` or `adb` device was connected at build completion, so the image
+has **not** been booted on hardware and `boot_b` has **not** been written in
+this round. The existing `boot_b` remains the last known-good image from
+2026-12-23. Do not treat this package as persistent until the following are
+tested via `fastboot boot boot-8gb-4k-keyboard-sleep.img`:
+
+1. Cold boot to `LoginWindow`: the keyboard appears above the password sheet;
+   touch every layer, Shift/Caps, clear, dismiss, floating and split controls;
+   type the `Steve233` password and confirm auto-login still works.
+2. Aqua status item and external-keyboard auto-hide; screen lock/unlock cycle
+   rebinds the panel without duplicate windows.
+3. With charger connected: lock the screen and verify charging continues;
+   press power to blank, wait in DarkWake, and verify charging stays alive.
+4. Sleep with no charger, plug the stable charger, wait for ADSP wake, and check
+   `sysctl -n kern.unixnu_charger_diag` for updated contract, `cells=1/1`,
+   `pumps=1/1`, and the expected net battery power.
+5. Run the 10-minute stable charge matrix, then and only then back up `boot_b`,
+   flash `boot_b` with this exact image and verify the post-reboot SHA-256 and
+   the same tests.
+
+The keyboard intentionally does not embed OPPO's separate Rime Chinese input
+method, candidate extension, dictation, or third-party emoji panel. It covers
+the password/login screen and native typing surface without adding another
+failing IME process to `LoginWindow`.

@@ -22,6 +22,11 @@ if 'armcpu_sleep_psci_control(1, 0x40000004u)' not in sleep_src:
     raise SystemExit('FAIL: ShengSleep.cpp must default platform-sleep-psci to core-level 0x40000004u')
 if 'armcpu_sleep_psci_control(1, 0x41000044u)' in sleep_src:
     raise SystemExit('FAIL: ShengSleep.cpp must not default to cluster 0x41000044u (resets to fastboot on wake)')
+for marker in ('SHENG_SLEEP_ADSP_INTID', 'gSource = ShengWakeAdsp', 'ShengWakeAdsp'):
+    if marker not in sleep_src:
+        raise SystemExit(f'FAIL: ShengSleep.cpp missing ADSP deep-sleep wake contract: {marker!r}')
+if 'SHENG_SLEEP_ADSP_INTID (32u + 229u)' not in (PACKAGE / 'ShengSleep.h').read_text():
+    raise SystemExit('FAIL: ShengSleep.h ADSP IPCC INTID is not 32 + 229')
 psci_patch = (ROOT / 'patches/xnu-12377/sheng-psci-idle.patch').read_text()
 for marker in ('+\t\t\tsheng_clean_poc(cpu_data_ptr, sizeof(cpu_data_t));',
                '+\t\t\tsheng_clean_poc(CpuDataEntries, sizeof(CpuDataEntries));',

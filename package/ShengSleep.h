@@ -7,6 +7,8 @@
 //   before the wait started keeps the interrupt pending, so the wait ends at once.
 // - the power key: PMK8550 PON interrupt bit 7, on the SPMI arbiter's interrupt (PDC pin 1, SPI 481, INTID 513). Pressed in its
 //   real-time status or in its latched status (a short press may be over before the check runs).
+// - the ADSP charger/IPC doorbell: IPCC client LPASS interrupt SPI 229 (INTID 261).  It wakes the AP when the ADSP battery manager
+//   receives a new charger contract while the AP cores are parked in deep platform sleep; user activity is not requested.
 // The press that woke the system and its release are not reported to macOS. Host-tested by tests/sheng_sleep_host.c.
 #ifndef SHENG_SLEEP_H
 #define SHENG_SLEEP_H

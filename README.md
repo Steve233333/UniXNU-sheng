@@ -48,6 +48,23 @@ This repository carries the board driver submodules:
 - `drivers/QcomDwc3` (USB XDCI/XHCI controller)
 - `drivers/QcomIris` (SM8550 Iris VPU decoder and VideoToolbox paravirt host)
 
+macOS 27.3 also ships the lock-screen access stack in the runtime addon:
+
+- `ShengKeyboard` (`tools/tablet/ShengKeyboard`) is a signed `__CGPreLoginApp`
+  resident LaunchAgent for `Aqua` and `LoginWindow`.  Its SkyLight lock-screen
+  space and 1500-level non-activating panel sit over the stock password sheet;
+  the panel provides letters/numbers/symbols layers, Shift/Caps, key flicks,
+  direct-touch rollover, modifier chords, backspace/return/space, clear-field
+  and floating/split layouts while hiding for an external hardware keyboard.
+- The keyboard talks to a TCC-free vendor Feature Report 7 device
+  (`2717:6f02`); `drivers/ShengHidInput` validates the 6KRO packet and forwards
+  it to the separate in-kernel boot keyboard (`2717:6f01`) with a 3 s stuck-key
+  release watchdog.  No Accessibility or Input Monitoring grant is required.
+- Deep platform sleep keeps the ADSP IPCC doorbell (SPI 229 / INTID 261) as a
+  wake source, so inserting power can wake the AP for an immediate charge-state
+  and authentication refresh instead of staying stuck in the pre-sleep contract.
+  User activity still follows the configured macOS Wake On AC policy.
+
 Shared components come from `UniXNU` and `UniXNU-sm8550-common`, including
 `NativeMetal`, `Adreno740`, `GopFramebuffer`, `NativeIOA2Audio` (pure-kernel
 IOAudio2 audio on iPadOS 27; macOS 27 uses stock Dolby DAP + CS35L43 HALO DSP +

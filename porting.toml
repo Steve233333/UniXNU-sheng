@@ -2672,3 +2672,46 @@ reference = "scripts/build-sheng-uvc.py"
 revision = "e84684dd850a3c9e4bd5dd3c1ed680af861c92af"
 command = "xcrun clang++ -target arm64e-apple-macos27.0 -mkernel -std=gnu++2b -Oz -Wall -Wextra -Werror package/ShengVirtualUvc.cpp + verify_uvc_object(scripts/usb-uvc-26C5035r.json)"
 result = "PASS PAC VERIFY: 385 AppleUSBHostController + 343 AppleUSBHostPort vtable slots signed with original 26C5035r diversities, 219 bindings, 4 data symbols, uvc-bindings.S/uvc-addresses.S assembled cleanly, llvm-objcopy globalized __GLOBAL__sub_I_ShengVirtualUvc.cpp, and CameraProbe.cpp + QcomCameraDarwin.cpp compiled cleanly against MacOSX.sdk Kernel headers."
+
+[[area]]
+id = "sheng-keyboard-sleep-charge"
+status = "implemented"
+components = ["ShengHidInput"]
+paths = ["tools/tablet/ShengKeyboard/**", "scripts/build-sheng-keyboard.py", "scripts/check-sheng-keyboard-host.py", "drivers/ShengHidInput/NativeHidInput.cpp", "drivers/ShengHidInput/test_virtual_keyboard.py", "package/HidInputProbe.cpp", "package/ShengSleep.cpp", "package/ShengSleep.h", "package/tests/sheng_sleep_host.c", "scripts/check-sleep-notifier-host.py", "scripts/check-sheng-sleep-host.py"]
+inputs = ["xnu-12377 device series with the reliable lid/power-key platform sleep interest and ArmCpu GIC wake-source hooks.", "Previous signed runtime addon and owner trust bundle from final-thermal-charge-20261223, preserving the existing Data seed and all existing runtime services.", "OPPO Pad Mini screen keyboard lessons for the pre-login SkyLight space, 1500-level non-activating panel, external-keyboard suppression and direct-touch rollover, adapted to Sheng's IOKit HID device rather than OPPO's 0x27c6:0x9969 protocol."]
+configuration = ["ShengSleep arms SHENG_SLEEP_ADSP_INTID = 32 + 229 (IPCC client LPASS SPI 229, INTID 261) in the ArmCpu wake list; ADSP doorbell wake sets ShengWakeAdsp and does not claim user activity itself.", "ShengHidInput creates a virtual boot keyboard at 0x2717:0x6f01 and a separate vendor-page control device at 0x2717:0x6f02 (Usage Page 0xFF00, Feature Report 7, 9 data bytes). Userland writes only to 0x6f02, avoiding Input Monitoring/TCC on the keyboard device.", "ShengKeyboard is installed by the macOS addon writer from Applications/ShengKeyboard.app and Library/LaunchAgents/org.unixnu.sheng-keyboard.plist; LaunchAgent LimitLoadToSessionType = [Aqua, LoginWindow]. Its arm64e executable carries __CGPreLoginApp,__cgpreloginapp.", "The panel joins a SkyLight absolute-level space at kSLSSpaceAbsoluteLevelNotificationCenterAtScreenLock and uses CGWindowLevelForKey(kCGAssistiveTechHighWindowLevelKey), canBecomeVisibleWithoutLogin, nonactivatingPanel and NSScreenSaver-style ordering."]
+procedure = ["Run python3 scripts/check-sheng-keyboard-host.py, python3 drivers/ShengHidInput/test_virtual_keyboard.py and python3 drivers/ShengHidInput/test_touch_send.py.", "Run SHENG_NO_SANITIZE=1 python3 scripts/check-charge-thermal-host.py and python3 scripts/check-sheng-repairs.py.", "Compile/package the 4 KiB macOS 27.3 kernel and boot image, and read back payload FAT entries for kernel, addon, trust and Data seed hashes.", "With the device in fastboot: fastboot boot boot-8gb-4k-keyboard-sleep.img; test LoginWindow keyboard on cold boot and every layer, then test lock/unlock, external keyboard, charging and sleep/wake diagnostics before any persistent write."]
+findings = ["The macOS addon writer maps Applications/ and Library/ directly onto the Data volume; the earlier apps/ keyboard path was never materialized and could not launch from a packaged image.", "The virtual keyboard control surface is intentionally a non-keyboard vendor HID device (0x6f02); both boot keyboard (0x6f01) and control device are verified by descriptor and forwarding contract tests.", "A direct payload FAT read-back verified kernel SHA-256 4bcf1c14e8ee5e8f662c00efae5e8577c6138ab8838671c5024770e9fa6ab364, addon SHA-256 975cc8b833ff8baca5cf6cfcee6ca668be23c6e7d09ca3486d3bc8e6bf045876 and Data seed SHA-256 05d8b9a52a096236366173985a4db65adcee56468ed19225e70ed4164ff8cecf.", "The boot image sha256 4ac258b6424f62655d16a912b2e7ddfe4c2f4d468c2251956b28c247633e0033 is built and round-trip verified but not yet booted on hardware; no boot_b partition was written in this round."]
+completion = ["Hardware LoginWindow keyboard, Aqua keyboard, automatic external-keyboard hide, screen lock/unlock rebinding, dark-sleep charging refresh and the 10-minute stable charge test all pass; only then persist the exact image to boot_b and re-verify after reboot."]
+limits = ["No fastboot/adb device was connected at build completion, so hardware validation and persistent boot_b write remain pending.", "The keyboard implementation covers letters/numbers/symbols, Shift/Caps, Ctrl/Option/Command, key flicks, direct-touch rollover, editing keys, clear, floating and split layouts. It does not bundle OPPO's separate Rime IME/candidate extension, dictation or emoji panel."]
+next_action = ["Connect the tablet in fastboot and boot the artifact image with fastboot boot; capture LoginWindow screenshots, charger diagnostics, and sleep/wake logs before persisting to boot_b."]
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-sheng-keyboard-host.py"
+command = "python3 scripts/check-sheng-keyboard-host.py"
+result = "PASS: arm64e ShengKeyboard app, __CGPreLoginApp section, signed app, Applications + LaunchAgents addon entries and 0755/0644 modes."
+
+[[area.evidence]]
+kind = "host"
+reference = "drivers/ShengHidInput/test_virtual_keyboard.py"
+command = "python3 drivers/ShengHidInput/test_virtual_keyboard.py"
+result = "PASS: virtual boot keyboard and vendor control descriptors, Feature Report 7 validation, forwarding to gShengVirtualKeyboard, 3 s watchdog and cleanup."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/sheng_sleep_host.c"
+command = "cc -std=c11 -Wall -Wextra -Werror -O1 package/tests/sheng_sleep_host.c -Ipackage -o /tmp/sheng_sleep_host && /tmp/sheng_sleep_host"
+result = "PASS: 468 sleep checks including ShengWakeAdsp naming and ArmCpu wake-source rules."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengSleep.cpp"
+command = "python3 scripts/check-sleep-notifier-host.py"
+result = "PASS: real-sleep priority notifications, display standby and UFS AH8 configured."
+
+[[area.evidence]]
+kind = "host"
+reference = "reports/sheng-final-thermal-charge.md"
+command = "scripts/package.sh --os macos --page-size 4k --ram 8gb ... && unixnu bootimg ..."
+result = "Full 4 KiB macOS 27.3 kernel compile/prelink PASS; payload 256 MiB and boot image 71,163,904 bytes built; payload FAT read-back hashes match; hardware test pending."

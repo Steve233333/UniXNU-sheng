@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // sheng's wake sources for macOS platform sleep (boot-arg platform-sleep=1), given to ArmCpu (drivers/ArmCpu, armcpu_sleep_register),
 // which calls them on the boot core with interrupts masked while the other cores are off: the lid (TLMM GPIO 171 on the TLMM summary
-// interrupt) and the power key (ButtonProbe.cpp, sheng_buttons_sleep_check). The logic is ShengSleep.h's.
+// interrupt), the power key (ButtonProbe.cpp, sheng_buttons_sleep_check), and the ADSP charger doorbell (IPCC SPI 229, used so a
+// cable inserted while the AP cores are off wakes the AP to refresh the charging contract without requesting user activity).
 // - prepare: saves the 210 pins' INTR_CFG, turns every enable off but the lid's (level high when the lid was closed as the sleep began).
 // - should_wake: the lid's level, or the power key's check; a lid read closed has its status cleared, so the summary drops.
 // - restore: writes the saved INTR_CFG back. Statuses latched while asleep stay, for their drivers once interrupts are on again.
 // A system sleep/wake interest reads the lid as the sleep begins and, after a wake by the lid or the power key, claims the wake and asks
-// the power manager for user activity, so that the system wakes fully (display on) rather than dark; it logs the wake and ArmCpu's
+// the power manager for user activity, so that the system wakes fully (display on) rather than dark. An ADSP doorbell wake leaves
+// user activity alone so ShengBattery can refresh charging while the display stays off; it logs the wake and ArmCpu's
 // counters ("sheng sleep:").
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
