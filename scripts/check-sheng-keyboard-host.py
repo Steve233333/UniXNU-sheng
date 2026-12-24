@@ -139,7 +139,13 @@ for marker in (
     "isLoginWindow: isLoginWindowSession",
     "application.setActivationPolicy(.accessory)",
     "withExtendedLifetime(delegate)",
-    "ShengKeyboardDiagnosticHUD",
+    "NSMenuDelegate",
+    "OPDKeyboardPresentationMode.allCases",
+    "selectPresentationMode",
+    "OPDKeyboardThemeMode.allCases",
+    "OPDLandscapeLayoutStyle.allCases",
+    "cycleShortcutSlot",
+    "NSStatusBar.system.statusItem",
 ):
     if marker not in main_swift:
         raise SystemExit(f"FAIL: Sheng launch shell missing {marker!r}")
