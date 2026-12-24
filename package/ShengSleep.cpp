@@ -78,7 +78,7 @@ uintptr_t gTlmm;
 uint32_t gSaved[SHENG_SLEEP_GPIO_COUNT], gAsleep[SHENG_SLEEP_GPIO_COUNT];
 volatile int gLidClosedAtSleep;
 volatile int gSource;   // sheng_wake_source of the last wake
-const uint32_t kWakeSpis[] = {SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID};
+const uint32_t kWakeSpis[] = {SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID, SHENG_SLEEP_ADSP_INTID};
 
 volatile uint32_t *reg(uint32_t gpio, uint32_t offset) {
     return reinterpret_cast<volatile uint32_t *>(gTlmm + static_cast<uintptr_t>(gpio) * TB_GPIO_STRIDE + offset);
@@ -114,6 +114,7 @@ int shouldWake(uint32_t intid) {
         return 0;
     }
     if (intid == SHENG_SLEEP_POWER_INTID && sheng_buttons_sleep_check && sheng_buttons_sleep_check()) {gSource = ShengWakePower; return 1;}
+    if (intid == SHENG_SLEEP_ADSP_INTID) {gSource = ShengWakeAdsp; return 1;}
     return 0;
 }
 
@@ -165,8 +166,9 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         gLidClosedAtSleep = lidClosed();
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
-        IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s\n", gLidClosedAtSleep ? "closed" : "open",
-              (lidArmed() && wakeOnLid) ? "yes" : "NO", powerArmed() ? "yes" : "NO");
+        IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s, ADSP %s\n", gLidClosedAtSleep ? "closed" : "open",
+              (lidArmed() && wakeOnLid) ? "yes" : "NO", powerArmed() ? "yes" : "NO",
+              &armcpu_sleep_register ? "yes" : "NO");
         break;
     }
     case kIOMessageSystemWillNotSleep:
@@ -176,7 +178,8 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         break;
     case kIOMessageSystemWillPowerOn:
-        if (root && gSource != ShengWakeNone) root->claimSystemWakeEvent(root, kWakeEventSource, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
+        if (root && (gSource == ShengWakeLid || gSource == ShengWakePower))
+            root->claimSystemWakeEvent(root, kWakeEventSource, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
         break;
     case kIOMessageSystemHasPoweredOn: {
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
@@ -189,7 +192,10 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         IOLog("sheng sleep: woke by %s (intid %u) after %llu ms; sleeps %u, spurious %u, masked %u, ticks %u, unarmed %u, cpu_off failures "
               "%u, phase %u\n", sheng_sleep_woke_by(st.last_reason, gSource), st.last_intid, counterMs(st.asleep_ticks), st.entries,
               st.spurious, st.masked, st.ticks, st.unarmed, st.cpu_off_failures, st.phase);
-        if (root && gSource != ShengWakeNone) root->requestUserActive(root, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
+        if (root && (gSource == ShengWakeLid || gSource == ShengWakePower))
+            root->requestUserActive(root, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
+        if (gSource == ShengWakeAdsp)
+            IOLog("sheng sleep: ADSP doorbell wake; ShengBattery confirms AC before user activity\n");
         break;
     }
     default:
@@ -224,7 +230,8 @@ void sleepThread(void *, wait_result_t) {
     if (!notifier) {sheng_sleep_stats[0] = -4; IOLog("sheng sleep: no sleep/wake interest\n"); return;}
 #endif
     sheng_sleep_stats[0] = 2;
-    IOLog("sheng sleep: wake sources lid (intid %u) and power (intid %u)%s\n", SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID,
+    IOLog("sheng sleep: wake sources lid (intid %u), power (intid %u) and ADSP (intid %u)%s\n",
+          SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID, SHENG_SLEEP_ADSP_INTID,
           sheng_buttons_sleep_check ? "" : ", power key check missing");
 }
 }  // namespace

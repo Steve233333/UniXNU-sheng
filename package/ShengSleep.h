@@ -19,6 +19,7 @@
 #define SHENG_SLEEP_RESERVED_COUNT 4u
 #define SHENG_SLEEP_LID_INTID (32u + 208u)
 #define SHENG_SLEEP_POWER_INTID (32u + 481u)
+#define SHENG_SLEEP_ADSP_INTID (32u + 229u)
 // INTR_CFG: bit 0 enable, 1 polarity, 3:2 detection (0 level, 1 rising, 2 falling, 3 both); bit 4 raw status and 7:5 target untouched.
 #define SHENG_SLEEP_INTR_ENABLE 1u
 #define SHENG_SLEEP_INTR_POLARITY (1u << 1)
@@ -32,7 +33,7 @@
 #define SHENG_SLEEP_ARMCPU_TIMER 2u
 #define SHENG_SLEEP_ARMCPU_STORM 3u
 
-enum sheng_wake_source {ShengWakeNone, ShengWakeLid, ShengWakePower};
+enum sheng_wake_source {ShengWakeNone, ShengWakeLid, ShengWakePower, ShengWakeAdsp};
 
 static inline int sheng_sleep_pin_usable(uint32_t gpio)
 {
@@ -83,6 +84,7 @@ static inline const char *sheng_sleep_woke_by(uint32_t armcpu_reason, int source
 {
     if (source == ShengWakeLid) return "lid";
     if (source == ShengWakePower) return "power";
+    if (source == ShengWakeAdsp) return "adsp";
     if (armcpu_reason == SHENG_SLEEP_ARMCPU_TIMER) return "timer";
     return armcpu_reason == SHENG_SLEEP_ARMCPU_STORM ? "storm" : "nothing";
 }
