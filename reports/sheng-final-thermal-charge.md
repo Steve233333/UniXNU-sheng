@@ -371,3 +371,80 @@ disconnected normally. The Qualcomm success bit is now set in both GPT copies,
 so ABL must stop decrementing the B-slot retry counter and select B on
 subsequent cold boots. Repeated cold-boot acceptance remains to be confirmed
 after the user performs the final reboot cycle.
+
+## 2026-12-25 merged upstream baseline and persistent B-slot update
+
+This image merges upstream `UniXNU-sheng` main at `a9c02a6c` into
+`codex/sheng-final-thermal-charge` (`c4277423`) and keeps the fork's charging,
+thermal, keyboard, sleep, location, UVC, and A/B repair work. The paired
+UniXNU core is `3f02e345`, which adds the SecureToken workaround for existing
+macOS Data volumes.
+
+Artifact directory:
+`/Volumes/Untitled/sheng-local-build-20261222/artifacts/merged-final-20261225`
+
+- Boot image: `boot-8gb-4k-merged-final.img`
+  - bytes: 71,589,888
+  - SHA-256:
+    `91e0e939a19914274eb7ff6057f9ae0c463aa6bd5137c4bd0135af91dd0889aa`
+  - header: Android boot v4; decoded payload 268,435,456 bytes
+- Source kernel SHA-256:
+  `b17c30001d19454c085782d3206dde6804776e3e13c9f63c8337e80211fe3d95`
+- Payload image SHA-256:
+  `213ac7ddf640efabef47cd61a7ae908dbf024d76fa715fde3284cd6c47c054ef`
+- UEFI FD SHA-256:
+  `edac994e1edb1e682cf399c25adedbfa47ebc96af55950d169a5c68a6480013f`
+
+Direct boot -> `UNXNFAT1` -> FAT32 read-back:
+
+- `EFI/UniXNU/Payloads/kernel.macho`:
+  `cce7256ff625a6bf94f58345cbfdfec24ad7d160ab89fd76c0911f04a6bc79dd`
+- `EFI/UniXNU/Payloads/kernel.macho.adt`:
+  `6d3f719f3b96d67ef7f0a8681c37e0d40680cfdecb9dbe78cbc1293b935deb96`
+- `EFI/UniXNU/Payloads/kernel.macho.gpuaddon`:
+  `a512414eeb05f5e12c9ec32adcb961006c1b3ce086e32586d54829ae68bd53b3`
+- `EFI/UniXNU/Payloads/kernel.macho.trustcache`:
+  `d2bec1adb8a6a20ef01d57f497d7dacd9bb954049adb59d61a3d00dde321bd9b`
+- `EFI/UniXNU/Payloads/scratch-data.img`:
+  `05d8b9a52a096236366173985a4db65adcee56468ed19225e70ed4164ff8cecf`
+
+The merged runtime addon retains the user-validated components and replaces
+only `bootshim/apfs_boot_util` with the `3f02e345` SecureToken migration:
+36,176 bytes, verified ad-hoc signature, CDHash
+`10c365c5c34ca7046b7687a97a13dcaba76fe3f8`. The trust bundle carries that
+CDHash and the rebuilt keyboard's CDHash
+`748f5c5251dd41cecc379604212d6a165b8eec56`.
+`scripts/verify-sheng-boot.py` also passed and confirmed the locationd text
+fixup in `kernel.macho.adt`.
+
+The image was first started temporarily with `fastboot boot`; the user
+confirmed normal startup before flashing. It was then written only to
+`boot_b`. The actual first 71,589,888 bytes read from
+`/dev/block/by-name/boot_b` in TWRP again produced the exact boot-image
+SHA-256 above. `fastboot flash boot_b` reset `slot-successful:b` to `no`, as
+expected; the TWRP helpers then restored the slot:
+
+```text
+ufs-bootlun 1 -> 2 verified
+slotctl --activate-b-success /dev/block/sde
+boot_a: priority=2 active=0 retry=6 success=0 unbootable=0
+boot_b: priority=3 active=1 retry=7 success=1 unbootable=0
+primary and backup GPT verified
+```
+
+Both GPT copies now have entry-array CRC `0x41f85850` and header CRCs
+`0x50cf3c25` / `0x05feb612`. Bootloader read-back returned:
+
+```text
+current-slot: b
+slot-successful:b: yes
+slot-unbootable:b: no
+slot-retry-count:b: 7
+```
+
+After a normal `fastboot reboot`, Fastboot disconnected, the installed macOS
+network came back at `192.168.31.108`, and ICMP responded. Therefore the image
+is persistently booting from `boot_b`; because `slot-successful:b` is set,
+ABL will not consume the retry counter on subsequent cold boots. The old known
+good capsule image remains backed up beside the final artifact as
+`backup/boot_b-current-capsule.img`.
