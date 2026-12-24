@@ -580,7 +580,7 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
   }
   gAwdlStarted = true;
   if (IOService::getPMRootDomain()) {
-    (void)registerSleepWakeInterest(awdlSleepInterest, nullptr, nullptr);
+    (void)registerPrioritySleepWakeInterest(awdlSleepInterest, nullptr, nullptr);
   }
   uint32_t avail = 1u;
   postAwdlEvent(nullptr, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof avail);

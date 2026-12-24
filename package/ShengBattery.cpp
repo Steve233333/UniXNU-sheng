@@ -202,7 +202,9 @@ class ShengBattery : public IOPMPowerSource {
     }
     void ensureSleepInterest() {
         if (!sleepNotifier && IOService::getPMRootDomain())
-            sleepNotifier = registerSleepWakeInterest(&ShengBattery::sleepWake, this, nullptr);
+            // Kernel priority clients receive SystemWillSleep only for a real system
+            // sleep, not for the Full -> DarkWake transition while charging stays active.
+            sleepNotifier = registerPrioritySleepWakeInterest(&ShengBattery::sleepWake, this, nullptr);
     }
 #endif
 

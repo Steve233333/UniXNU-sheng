@@ -509,7 +509,7 @@ void worker(void *,wait_result_t) {
     for(;;) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!gBtSleepNotifier && IOService::getPMRootDomain()) {
-            gBtSleepNotifier = registerSleepWakeInterest(btSleepWake, nullptr, nullptr);
+            gBtSleepNotifier = registerPrioritySleepWakeInterest(btSleepWake, nullptr, nullptr);
         }
 #endif
         if (__atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE)) {

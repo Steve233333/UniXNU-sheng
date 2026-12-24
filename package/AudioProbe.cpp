@@ -1335,7 +1335,7 @@ void serve(uint32_t ms) {
     for (;;) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!ms && !gAudioSleepNotifier && IOService::getPMRootDomain()) {
-            gAudioSleepNotifier = registerSleepWakeInterest(audioSleepWake, nullptr, nullptr);
+            gAudioSleepNotifier = registerPrioritySleepWakeInterest(audioSleepWake, nullptr, nullptr);
         }
 #endif
         observeStockDspState();

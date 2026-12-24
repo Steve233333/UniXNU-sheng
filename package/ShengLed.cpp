@@ -180,7 +180,7 @@ void ledThread(void *, wait_result_t)
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!sleepNotifier && notifierTries < 240u) {
             if (IOService::getPMRootDomain()) {
-                sleepNotifier = registerSleepWakeInterest(ledSleepWake, nullptr, nullptr);
+                sleepNotifier = registerPrioritySleepWakeInterest(ledSleepWake, nullptr, nullptr);
             }
             ++notifierTries;
         }
