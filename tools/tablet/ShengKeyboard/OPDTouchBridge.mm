@@ -7,10 +7,12 @@
 #import <IOKit/hid/IOHIDManager.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <unistd.h>
 
 static constexpr uint16_t kVendorID = 0x2717;
 static constexpr uint16_t kKeyboardProductID = 0x6f01;
@@ -20,6 +22,15 @@ static constexpr uint8_t kFeatureVersion = 1;
 static constexpr uint8_t kOpSetKeyState = 1;
 static constexpr uint8_t kOpClearAll = 2;
 static constexpr uint8_t kPacketLength = 10;
+
+static void logBridgeEvent(const char *event, long value) {
+    char path[128];
+    snprintf(path, sizeof(path), "/tmp/sheng-keyboard-hid-%u.log", geteuid());
+    FILE *file = fopen(path, "a");
+    if (!file) return;
+    fprintf(file, "%s=%ld\n", event, value);
+    fclose(file);
+}
 
 static uint32_t deviceUInt32(IOHIDDeviceRef device, CFStringRef key) {
     if (!device) return 0;
@@ -147,7 +158,8 @@ static void keyboardDeviceRemoved(void *context,
     if (_controlDevice) CFRelease(_controlDevice);
     CFRetain(device);
     _controlDevice = device;
-    (void)IOHIDDeviceOpen(_controlDevice, kIOHIDOptionsTypeNone);
+    IOReturn rc = IOHIDDeviceOpen(_controlDevice, kIOHIDOptionsTypeNone);
+    logBridgeEvent("hid-attached-open-rc", rc);
 }
 
 - (void)detachControlDevice:(IOHIDDeviceRef)device {
@@ -263,6 +275,7 @@ static void keyboardDeviceRemoved(void *context,
                 device, kIOHIDReportTypeFeature, kFeatureReportID,
                 bytes + 1, kPacketLength - 1);
         }
+        if (rc != kIOReturnSuccess) logBridgeEvent("hid-set-report-rc", rc);
         CFRelease(device);
     });
     return YES;

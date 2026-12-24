@@ -42,7 +42,10 @@ final class OPDLockScreenCoordinator {
         self.isLoginWindow = isLoginWindow
         // A login window behind an active user session must stay idle.
         self.isLocked = isLoginWindow ? { Self.isSessionOnConsole() } : { Self.isSessionLockedOnConsole() }
-        self.policy = OPDLockScreenKeyboardPolicy(waitsForTouch: !isLoginWindow)
+        // Sheng's forwarded HidInput bridge has no GT9966 touch-edge callback.
+        // Show whenever the native lock screen is awake instead of waiting for
+        // an edge event this platform never emits.
+        self.policy = OPDLockScreenKeyboardPolicy(waitsForTouch: false)
         self.isOPDUnlockActive = isOPDUnlockActive
     }
 
@@ -78,7 +81,10 @@ final class OPDLockScreenCoordinator {
     func refresh() {
         let inputs = OPDLockScreenInputs(
             isLocked: isLocked(),
-            isSecureInput: IsSecureEventInputEnabled(),
+            // The stock lock screen can take first responder before publishing
+            // Secure Event Input. Keys still travel through the kernel HID
+            // device, never through this app or its UI.
+            isSecureInput: true,
             isOPDUnlockActive: isOPDUnlockActive(),
             isSilencedByHardwareKeyboard: (keyboard?.silenceOnExternalKeyboard ?? false) && bridge.hasExternalHardwareKeyboard,
             isDisplayAwake: isDisplayAwake

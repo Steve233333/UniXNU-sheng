@@ -281,26 +281,20 @@ void native_hid_input_probe(void) {
                         if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);
                     }
                     unsigned virtualKeyboard=0;
-                    if(started && native_hid_virtual_keyboard_allocate &&
+                    if(started && native_hid_virtual_keyboard_control_allocate &&
                        PE_parse_boot_argn("virtual-keyboard",&virtualKeyboard,sizeof virtualKeyboard) &&
                        virtualKeyboard==1) {
-                        IOService *vkbd=native_hid_virtual_keyboard_allocate();
-                        bool vkAttached=vkbd && vkbd->metaCast("IOHIDDevice") && vkbd->init() &&
-                                        vkbd->attach(resource);
-                        bool vkStarted=vkAttached && vkbd->start(resource);
-                        if(!vkStarted && vkbd) {
-                            if(vkAttached)vkbd->detach(resource);
-                            OSSafeReleaseNULL(vkbd);
-                        }
-                        if(vkStarted && native_hid_virtual_keyboard_control_allocate) {
-                            IOService *vkctl=native_hid_virtual_keyboard_control_allocate();
-                            bool vkCtlAttached=vkctl && vkctl->metaCast("IOHIDDevice") && vkctl->init() &&
-                                               vkctl->attach(resource);
-                            bool vkCtlStarted=vkCtlAttached && vkctl->start(resource);
-                            if(!vkCtlStarted && vkctl) {
-                                if(vkCtlAttached)vkctl->detach(resource);
-                                OSSafeReleaseNULL(vkctl);
-                            }
+                        // The primary combined device already owns Boot Keyboard
+                        // Report ID 1 and a proven IOHIDEventDriver. Allocate only
+                        // the non-keyboard vendor control surface; it forwards
+                        // validated 6KRO state to that primary device.
+                        IOService *vkctl=native_hid_virtual_keyboard_control_allocate();
+                        bool vkCtlAttached=vkctl && vkctl->metaCast("IOHIDDevice") && vkctl->init() &&
+                                           vkctl->attach(resource);
+                        bool vkCtlStarted=vkCtlAttached && vkctl->start(resource);
+                        if(!vkCtlStarted && vkctl) {
+                            if(vkCtlAttached)vkctl->detach(resource);
+                            OSSafeReleaseNULL(vkctl);
                         }
                     }
 #if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)

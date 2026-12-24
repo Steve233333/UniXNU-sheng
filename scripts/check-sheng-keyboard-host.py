@@ -84,6 +84,8 @@ for marker in (
     "SLSSpaceCreate",
     "kSLSSpaceAbsoluteLevelNotificationCenterAtScreenLock",
     "OPDDoubleTapDetector",
+    "OPDLockScreenKeyboardPolicy(waitsForTouch: false)",
+    "isSecureInput: true",
 ):
     if marker not in swift:
         raise SystemExit(f"FAIL: OPPO keyboard core missing {marker!r}")
@@ -113,6 +115,7 @@ for marker in (
     "sendKeyStateMods:",
     "clearAllKeys",
     "hasExternalHardwareKeyboard",
+    "logBridgeEvent(",
 ):
     if marker not in bridge:
         raise SystemExit(f"FAIL: Sheng HID bridge missing {marker!r}")
