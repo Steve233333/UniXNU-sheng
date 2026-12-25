@@ -97,6 +97,30 @@ Final temporary boot image:
 - SHA-256:
   `6786003059ccaf147d1faf61d6296cec05d88347fae6c97dda3426cbc86b07a6`
 
-No partition was written in this round. The image is temporary-build
-validated only; it still needs `fastboot boot` hardware verification of the
-microphone key and Dictation in the Aqua session before any `boot_b` write.
+The image was first verified with `fastboot boot`; the user confirmed normal
+startup and working Dictation before persistence.  It was then written only
+to `boot_b`.  The pre-flash persistent image was saved as
+`backup-boot_b-20261225/boot_b-before-dictation.img` with SHA-256
+`91e0e939a19914274eb7ff6057f9ae0c463aa6bd5137c4bd0135af91dd0889aa`.
+
+TWRP read-back of the first 71,725,056 bytes of `/dev/block/by-name/boot_b`
+from UFS boot LUN 2 produced exactly:
+
+`6786003059ccaf147d1faf61d6296cec05d88347fae6c97dda3426cbc86b07a6`
+
+`fastboot flash boot_b` cleared the Qualcomm successful bit, as expected.
+TWRP on slot A then selected UFS boot LUN 2 and ran
+`slotctl --activate-b-success /dev/block/sde`, restoring:
+
+- `boot_a`: priority 2, active 0, retry 6, success 0, unbootable 0
+- `boot_b`: priority 3, active 1, retry 7, success 1, unbootable 0
+- primary/backup GPT header CRCs `50cf3c25` / `05feb612`, entry-array CRC
+  `41f85850`
+- `ufs-bootlun`: boot_lun 2
+
+The tablet was then rebooted; TWRP ADB and Fastboot disconnected and
+`192.168.31.108` responded to ICMP again.  Partition contents other than
+`boot_b` were not written: `boot_a`, `vendor_boot_b`, `userdata`, the Data
+seed and the partition layout remain intact.  Only the Qualcomm A/B slot
+attribute bits in the two GPT copies were updated to retain the B-slot
+success state.
