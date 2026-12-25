@@ -22,7 +22,6 @@
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
-#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -139,6 +138,13 @@ void chargeHmac(const uint8_t *key, uint32_t keyBytes, const uint8_t *message, u
 const ShengChargeCrypto kChargeCrypto = {chargeRandom, chargeHmac};
 }
 
+/* powerd enumerates AppleSmartBatteryPack services by their "ID" property and
+ * reads BatteryData to build the IOPS BatteryPacks/BatteryHealth description.
+ * The original AppleSmartBatteryManager is not loaded in this kernel. */
+class AppleSmartBatteryPack : public IOService {
+    OSDeclareDefaultStructors(AppleSmartBatteryPack)
+};
+
 class ShengBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(ShengBattery)
     IOWorkLoop *loop = nullptr;
@@ -149,6 +155,7 @@ class ShengBattery : public IOPMPowerSource {
     uint32_t ringHead = 0, ringCount = 0;
     volatile uint32_t channelUp = 0, channelChanged = 0, channelLost = 0;
     bool wasUp = false, published = false;
+    AppleSmartBatteryPack *batteryPack = nullptr;
     int lastExternal = -1;  // the external power last published, -1 before a first reading
     uint32_t refreshes = 0;
     ShengBattmgr bm;
@@ -988,6 +995,66 @@ class ShengBattery : public IOPMPowerSource {
             native_hvdcp_stats[0] = 1;
         }
     }
+    OSDictionary *buildBatteryData(const ShengBatterySnapshot &s, int maxCapPct) {
+        OSDictionary *bdata = OSDictionary::withCapacity(18);
+        if (!bdata) return nullptr;
+        if (s.cycles > 0 || (s.cycles == 0 && ((bm.valid >> BmCycles) & 1u)))
+            dictNumber(bdata, "CycleCount", s.cycles);
+        if (s.design_mah > 0) dictNumber(bdata, "DesignCapacity", s.design_mah);
+        if (s.full_mah > 0) {
+            dictNumber(bdata, "FullChargeCapacity", s.full_mah);
+            dictNumber(bdata, "MaxCapacity", s.full_mah);
+            dictNumber(bdata, "NominalChargeCapacity", s.full_mah);
+        }
+        if (s.raw_mah > 0) dictNumber(bdata, "RemainingCapacity", s.raw_mah);
+        if (maxCapPct > 0) dictNumber(bdata, "MaximumCapacityPercent", maxCapPct);
+        dictNumber(bdata, "PermanentFailureStatus", 0);
+        dictNumber(bdata, "StateOfCharge", s.percent);
+        if (s.voltage_mv > 0) dictNumber(bdata, "Voltage", s.voltage_mv);
+        dictNumber(bdata, "AverageCurrent", s.current_ma);
+        dictNumber(bdata, "FullyCharged", s.fully_charged ? 1 : 0);
+        dictNumber(bdata, "Flags", s.charging ? 0 : 0x0080);
+        if (OSString *ser = OSString::withCString("SHENG-BAT-0001"))
+            {bdata->setObject("Serial", ser); ser->release();}
+        return bdata;
+    }
+    void publishBatteryPack(const ShengBatterySnapshot &s, int maxCapPct) {
+        AppleSmartBatteryPack *pack = batteryPack;
+        const bool fresh = pack == nullptr;
+        if (fresh) {
+            pack = OSTypeAlloc(AppleSmartBatteryPack);
+            if (!pack) return;
+            if (!pack->init() || !pack->attach(this)) {
+                pack->release();
+                return;
+            }
+            if (OSNumber *id = OSNumber::withNumber((unsigned long long)0, 32)) {
+                pack->setProperty("ID", id);
+                id->release();
+            }
+        }
+        if (OSDictionary *bdata = buildBatteryData(s, maxCapPct)) {
+            pack->setProperty("BatteryData", bdata);
+            bdata->release();
+        }
+        const auto packNumber = [pack](const char *key, int64_t value) {
+            if (OSNumber *n = OSNumber::withNumber((unsigned long long)value, 32)) {
+                pack->setProperty(key, n);
+                n->release();
+            }
+        };
+        if (s.full_mah > 0) {
+            packNumber("AppleRawMaxCapacity", s.full_mah);
+            packNumber("NominalChargeCapacity", s.full_mah);
+        }
+        if (s.design_mah > 0) packNumber("DesignCapacity", s.design_mah);
+        packNumber("CycleCount", s.cycles);
+        if (maxCapPct > 0) packNumber("MaximumCapacityPercent", maxCapPct);
+        if (fresh) {
+            pack->registerService();
+            batteryPack = pack;
+        }
+    }
     void publish() {
         syncChargeLimit();
         ShengBatterySnapshot s;
@@ -1058,24 +1125,6 @@ class ShengBattery : public IOPMPowerSource {
         }
         string(kIOPMPSBatteryHealthKey, s.health_good ? "Good" : "Check Battery");
         number("HealthConfidence", s.health_good ? kIOPMGoodValue : kIOPMPoorValue);
-        /* SPPowerDataType reads the power source's BatteryPacks[0].BatteryHealth
-         * dictionary.  Keep this in addition to the legacy flat keys above. */
-        if (OSArray *packs = OSArray::withCapacity(1)) {
-            if (OSDictionary *pack = OSDictionary::withCapacity(1)) {
-                if (OSDictionary *health = OSDictionary::withCapacity(2)) {
-                    dictNumber(health, "Battery Service State", s.health_good ? 0 : 1);
-                    if (maxCapPct > 0) dictNumber(health, "Maximum Capacity Percent", maxCapPct);
-                    pack->setObject("BatteryHealth", health);
-                    health->release();
-                }
-                packs->setObject(pack);
-                pack->release();
-            }
-            const OSSymbol *key = OSSymbol::withCString("BatteryPacks");
-            if (key) setPSProperty(key, packs);
-            OSSafeReleaseNULL(key);
-            packs->release();
-        }
         number("PermanentFailureStatus", 0);
         number("InstantAmperage", s.current_ma);
         if (s.voltage_mv > 0) {
@@ -1098,22 +1147,7 @@ class ShengBattery : public IOPMPowerSource {
         if (s.full_mah > 0) {number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah);}
         if (s.design_mah > 0) number("DesignCapacity", s.design_mah);
         if (maxCapPct > 0) number("MaximumCapacityPercent", maxCapPct);
-        if (OSDictionary *bdata = OSDictionary::withCapacity(12)) {
-            if (s.cycles > 0 || (s.cycles == 0 && ((bm.valid >> BmCycles) & 1u)))
-                dictNumber(bdata, "CycleCount", s.cycles);
-            if (s.design_mah > 0) dictNumber(bdata, "DesignCapacity", s.design_mah);
-            if (s.full_mah > 0) {
-                dictNumber(bdata, "FullChargeCapacity", s.full_mah);
-                dictNumber(bdata, "MaxCapacity", s.full_mah);
-                dictNumber(bdata, "NominalChargeCapacity", s.full_mah);
-            }
-            if (maxCapPct > 0) dictNumber(bdata, "MaximumCapacityPercent", maxCapPct);
-            dictNumber(bdata, "PermanentFailureStatus", 0);
-            dictNumber(bdata, "StateOfCharge", s.percent);
-            if (s.voltage_mv > 0) dictNumber(bdata, "Voltage", s.voltage_mv);
-            dictNumber(bdata, "Flags", s.charging ? 0 : 0x0080);
-            if (OSString *ser = OSString::withCString("SHENG-BAT-0001"))
-                {bdata->setObject("Serial", ser); ser->release();}
+        if (OSDictionary *bdata = buildBatteryData(s, maxCapPct)) {
             const OSSymbol *key = OSSymbol::withCString("BatteryData");
             if (key) setPSProperty(key, bdata);
             OSSafeReleaseNULL(key);
@@ -1194,6 +1228,7 @@ class ShengBattery : public IOPMPowerSource {
             registerService();
             native_battery_stats[0] = 4;
         }
+        publishBatteryPack(s, maxCapPct);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         // Plugging or unplugging power counts as a user action (ShengBattmgr.h). powerd gets the request before the source change,
         // so the battery's shorter display sleep does not dim a display whose cable the user just moved.
@@ -1531,6 +1566,7 @@ public:
         return true;
     }
 };
+OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService)
 OSDefineMetaClassAndStructors(ShengBattery, IOPMPowerSource)
 
 // Called by BatteryProbe.cpp once this file's classes are registered.
