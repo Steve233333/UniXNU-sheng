@@ -69,6 +69,29 @@ static void reserved_pins_not_usable(void)
 static void lid_open_wakes(void) {CHECK(sheng_sleep_lid_wakes(1u) == 1); CHECK(sheng_sleep_lid_wakes(3u) == 1);}
 static void lid_closed_sleeps(void) {CHECK(sheng_sleep_lid_wakes(0u) == 0); CHECK(sheng_sleep_lid_wakes(2u) == 0);}
 
+// The TLMM summary is shared: only a closed-at-sleep to open transition is a lid wake.
+static void lid_wake_requires_closed_to_open(void)
+{
+    CHECK(sheng_sleep_lid_should_wake(1, 1, 1));
+    CHECK(!sheng_sleep_lid_should_wake(1, 0, 1));   // already open: another pin or stale status
+    CHECK(!sheng_sleep_lid_should_wake(1, 1, 0));   // still closed
+    CHECK(!sheng_sleep_lid_should_wake(0, 1, 1));   // wake on clamshell disabled
+}
+
+// All usable AP-routed pins can hold the shared TLMM summary; other targets and reserved pins are left alone.
+static void stale_status_clears_only_ap_pins(void)
+{
+    uint32_t cfg[SHENG_SLEEP_GPIO_COUNT];
+    fill(cfg);
+    CHECK(sheng_sleep_pin_ap_interrupt(SHENG_SLEEP_LID_GPIO, cfg[SHENG_SLEEP_LID_GPIO]));
+    cfg[10] = (0u << 5) | (1u << 2) | 1u;
+    cfg[11] = (4u << 5) | (3u << 2) | 1u;
+    CHECK(!sheng_sleep_pin_ap_interrupt(10, cfg[10]));
+    CHECK(!sheng_sleep_pin_ap_interrupt(11, cfg[11]));
+    CHECK(sheng_sleep_pin_ap_interrupt(12, cfg[12]));
+    CHECK(!sheng_sleep_pin_ap_interrupt(38, (3u << 5) | 1u));
+}
+
 // Closed when the sleep began: level high while asleep, so a lid already open when the wait starts holds the interrupt pending.
 static void lid_level_high_when_closed_at_sleep(void)
 {
@@ -139,9 +162,8 @@ static void woke_by_names(void)
     CHECK(strcmp(sheng_sleep_woke_by(3u, ShengWakeNone), "storm") == 0);   // ArmcpuWakeStorm: a line kept firing
 }
 
-// The lid pin's status is cleared before every wait, the lid open too: an edge latched while the system was awake (the lid opened or
-// closed some time before; KeyboardProbe polls the pin and leaves the status) raised the summary the moment the wait began, and with
-// the lid open that is a wake: the system woke 3 ms after it slept (seen on the tablet: sleeps 1, woke by lid).
+// The lid pin's status is cleared before every wait, along with every other AP-routed TLMM pin (stale_status_clears_only_ap_pins):
+// one latched status on the shared summary made CPU_SUSPEND return inline and was falsely counted as a lid wake.
 static void lid_status_cleared_open_or_closed(void)
 {
     CHECK(sheng_sleep_clear_lid_status(1));
@@ -156,6 +178,8 @@ int main(void)
     reserved_pins_not_usable();
     lid_open_wakes();
     lid_closed_sleeps();
+    lid_wake_requires_closed_to_open();
+    stale_status_clears_only_ap_pins();
     lid_level_high_when_closed_at_sleep();
     lid_unchanged_when_open_at_sleep();
     lid_open_before_wait_wakes_at_once();

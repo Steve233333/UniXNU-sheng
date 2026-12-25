@@ -90,18 +90,23 @@ int lidClosed() {return !sheng_sleep_lid_wakes(*reg(SHENG_SLEEP_LID_GPIO, kIo));
 
 void prepare() {
     gSource = ShengWakeNone;
+    gLidClosedAtSleep = lidClosed();
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) gSaved[i] = sheng_sleep_pin_usable(i) ? *reg(i, kIntrCfg) : 0;
     sheng_sleep_tlmm_keep(gSaved, gAsleep);
     // Closed as the sleep began, or now: a sleep again from a dark wake gets no will-sleep notification.
     // Honor IOPMrootDomain WakeOnClamshell setting: when disabled, mask the lid pin interrupt while asleep.
-    const uint32_t lidArmedCfg = sheng_sleep_lid_cfg(gSaved[SHENG_SLEEP_LID_GPIO], gLidClosedAtSleep || lidClosed());
+    const uint32_t lidArmedCfg = sheng_sleep_lid_cfg(gSaved[SHENG_SLEEP_LID_GPIO], gLidClosedAtSleep);
     gAsleep[SHENG_SLEEP_LID_GPIO] = sheng_power_lid_sleep_cfg(gSaved[SHENG_SLEEP_LID_GPIO], lidArmedCfg,
                                                               SHENG_SLEEP_INTR_ENABLE, sheng_power_read_settings());
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
         if (sheng_sleep_pin_usable(i) && gAsleep[i] != gSaved[i]) *reg(i, kIntrCfg) = gAsleep[i];
     }
-    // An edge latched before the wait, open or closed (ShengSleep.h sheng_sleep_clear_lid_status): cleared, so that only the lid
-    // moving while asleep raises the summary.
+    // The TLMM summary is shared. Clear every stale AP-routed status after masks are in
+    // place, or a pin latched before sleep keeps the summary asserted and makes the
+    // first CPU_SUSPEND return inline as a false lid wake.
+    for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
+        if (sheng_sleep_pin_ap_interrupt(i, gSaved[i])) *reg(i, kIntrStatus) = 0;
+    }
     if (sheng_sleep_clear_lid_status(lidClosed())) *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
     barrier();
     sheng_sleep_stats[1] = sheng_sleep_stats[1] + 1;
@@ -109,7 +114,12 @@ void prepare() {
 
 int shouldWake(uint32_t intid) {
     if (intid == SHENG_SLEEP_LID_INTID) {
-        if (sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL) && !lidClosed()) {gSource = ShengWakeLid; return 1;}
+        const int lidOpenNow = !lidClosed();
+        const int wake = sheng_sleep_lid_should_wake(
+            sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL),
+            gLidClosedAtSleep, lidOpenNow);
+        gLidClosedAtSleep = lidOpenNow ? 0 : 1;
+        if (wake) {gSource = ShengWakeLid; return 1;}
         *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
         barrier();
         sheng_sleep_stats[4] = sheng_sleep_stats[4] + 1;
