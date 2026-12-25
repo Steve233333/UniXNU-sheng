@@ -22,6 +22,7 @@ static constexpr uint8_t kFeatureReportID = 7;
 static constexpr uint8_t kFeatureVersion = 1;
 static constexpr uint8_t kOpSetKeyState = 1;
 static constexpr uint8_t kOpClearAll = 2;
+static constexpr uint8_t kOpConsumerTap = 3;
 static constexpr uint8_t kPacketLength = 10;
 
 static void logBridgeEvent(const char *event, long value) {
@@ -346,11 +347,14 @@ static void keyboardDeviceRemoved(void *context,
 }
 
 - (BOOL)sendConsumerTap:(uint16_t)usage {
-    // The Sheng control report is a strict boot-keyboard 6KRO surface.  The
-    // lock-screen keyboard does not need consumer usages; rejecting them here
-    // keeps malformed packets out of the validated kernel parser.
-    (void)usage;
-    return YES;
+    if (usage == 0 || usage > 0x03ffu) return NO;
+    uint8_t packet[kPacketLength] = {0};
+    packet[0] = kFeatureReportID;
+    packet[1] = static_cast<uint8_t>((kFeatureVersion << 4) | kOpConsumerTap);
+    packet[2] = static_cast<uint8_t>(usage & 0xffu);
+    packet[3] = static_cast<uint8_t>((usage >> 8) & 0xffu);
+    [self finishPacket:packet];
+    return [self sendPacket:packet];
 }
 
 - (BOOL)syncLogicalPanelFrame:(NSRect)panelFrame

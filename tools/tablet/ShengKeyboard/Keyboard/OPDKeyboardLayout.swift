@@ -692,29 +692,31 @@ enum OPDKeyboardLayoutBuilder {
         if compact {
             return [
                 OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.30),
-                OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 1.0, sfSymbol: "globe"),
-                OPDKeySpec(id: "cmd_l",   role: .modifier(bit: OPDHidMod.cmd, symbol: "command", compactLabel: "⌘"), style: .function, weight: 0.95, sfSymbol: "command"),
-                OPDKeySpec(id: "space",   role: .space, style: .spacebar, weight: 4.50),
-                OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.20, sfSymbol: "keyboard.chevron.compact.down"),
+                OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 0.95, sfSymbol: "globe"),
+                OPDKeySpec(id: "dictation", role: .dictation, style: .function, weight: 0.95, sfSymbol: "mic.fill"),
+                OPDKeySpec(id: "cmd_l",   role: .modifier(bit: OPDHidMod.cmd, symbol: "command", compactLabel: "⌘"), style: .function, weight: 0.90, sfSymbol: "command"),
+                OPDKeySpec(id: "space",   role: .space, style: .spacebar, weight: 3.90),
+                OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.15, sfSymbol: "keyboard.chevron.compact.down"),
             ]
         }
 
         if isPortrait {
-            // Portrait handheld 2-thumb: minimal 6-key bottom row, wide spacebar (~49% width!)
+            // Portrait handheld 2-thumb: minimal bottom row with a wide spacebar.
             var row: [OPDKeySpec] = [
                 OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.28),
-                OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 1.00, sfSymbol: "globe"),
-                OPDKeySpec(id: "emoji",   role: .emoji, style: .function, weight: 0.96, sfSymbol: "face.smiling"),
+                OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 0.95, sfSymbol: "globe"),
+                OPDKeySpec(id: "emoji",   role: .emoji, style: .function, weight: 0.92, sfSymbol: "face.smiling"),
+                OPDKeySpec(id: "dictation", role: .dictation, style: .function, weight: 0.92, sfSymbol: "mic.fill"),
             ]
             if contextKind == .url {
-                row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 3.90))
+                row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 3.50))
                 row.append(OPDKeySpec(id: "url_sl", role: .literalText("/"), style: .function, weight: 0.95))
             } else {
-                row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 5.20))
+                row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 4.60))
             }
             row += [
-                OPDKeySpec(id: "cmd_l",   role: .modifier(bit: OPDHidMod.cmd, symbol: "command", compactLabel: "⌘"), style: .function, weight: 1.00, sfSymbol: "command"),
-                OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.18, sfSymbol: "keyboard.chevron.compact.down"),
+                OPDKeySpec(id: "cmd_l",   role: .modifier(bit: OPDHidMod.cmd, symbol: "command", compactLabel: "⌘"), style: .function, weight: 0.95, sfSymbol: "command"),
+                OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.12, sfSymbol: "keyboard.chevron.compact.down"),
             ]
             return row
         }
@@ -722,8 +724,9 @@ enum OPDKeyboardLayoutBuilder {
         // Landscape (Comfort vs Pro)
         var row: [OPDKeySpec] = [
             OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.18),
-            OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 0.98, sfSymbol: "globe"),
-            OPDKeySpec(id: "emoji",   role: .emoji, style: .function, weight: 0.92, sfSymbol: "face.smiling"),
+            OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 0.95, sfSymbol: "globe"),
+            OPDKeySpec(id: "emoji",   role: .emoji, style: .function, weight: 0.90, sfSymbol: "face.smiling"),
+            OPDKeySpec(id: "dictation", role: .dictation, style: .function, weight: 0.90, sfSymbol: "mic.fill"),
         ]
         if showDesktopMods {
             row += [
@@ -732,7 +735,7 @@ enum OPDKeyboardLayoutBuilder {
                 OPDKeySpec(id: "cmd_l",  role: .modifier(bit: OPDHidMod.cmd,  symbol: "command", compactLabel: "⌘"), style: .function, weight: 0.96, sfSymbol: "command"),
             ]
         }
-        row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: showArrows ? 4.40 : 6.20))
+        row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: showArrows ? 3.90 : 5.40))
         if showArrows {
             row += [
                 OPDKeySpec(id: "arr_l", role: .arrow(usage: OPDHidKey.leftArrow,  symbol: "arrow.left"),  style: .function, weight: 0.82, sfSymbol: "arrow.left"),
@@ -741,7 +744,7 @@ enum OPDKeyboardLayoutBuilder {
                 OPDKeySpec(id: "arr_r", role: .arrow(usage: OPDHidKey.rightArrow, symbol: "arrow.right"), style: .function, weight: 0.82, sfSymbol: "arrow.right"),
             ]
         }
-        row.append(OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.15, sfSymbol: "keyboard.chevron.compact.down"))
+        row.append(OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.12, sfSymbol: "keyboard.chevron.compact.down"))
         return row
     }
 

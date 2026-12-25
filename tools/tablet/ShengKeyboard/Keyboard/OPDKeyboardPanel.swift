@@ -2161,7 +2161,18 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     func keyboardViewDidRequestDictation() {
         dismissPopover()
-        // Trigger macOS native Dictation (default Globe/Fn double-tap or DictationIM)
+        // Prefer the TCC-free HID Globe path.  macOS treats Consumer 0x029D as
+        // the Globe/Fn modifier; two taps trigger the system Dictation shortcut
+        // even when Secure Event Input blocks synthetic CGEvent key taps.
+        if bridge?.sendConsumerTap(0x029D) == true {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                _ = self?.bridge?.sendConsumerTap(0x029D)
+            }
+            opdKbdPerfLog("[kbd] dictation via HID globe double-tap")
+            return
+        }
+        // Fallback for an older control device or a session without the HID
+        // consumer collection: post the native Fn double-tap through CGEvent.
         if let src = CGEventSource(stateID: .hidSystemState) {
             for i in 0..<2 {
                 let delay = Double(i) * 0.06
@@ -2176,7 +2187,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 }
             }
         }
-        opdKbdPerfLog("[kbd] dictation triggered")
+        opdKbdPerfLog("[kbd] dictation via CGEvent fallback")
     }
 
     func keyboardViewDidRequestPinchMorph(shrink: Bool) {

@@ -90,6 +90,10 @@ for marker in (
     "lockScreenSpace.raise([cp])",
     "isLockScreenActive && silenceOnExternalKeyboard",
     "UserDefaults.standard.set(silenceOnExternalKeyboard, forKey: Self.prefKeyExtSilence)\n            updateEdgeCapsuleVisibility()",
+    "role: .dictation",
+    "sfSymbol: \"mic.fill\"",
+    "dictation via HID globe double-tap",
+    "sendConsumerTap(0x029D)",
 ):
     if marker not in swift:
         raise SystemExit(f"FAIL: OPPO keyboard core missing {marker!r}")
@@ -111,12 +115,14 @@ for marker in (
     "kFeatureVersion = 1",
     "kOpSetKeyState = 1",
     "kOpClearAll = 2",
+    "kOpConsumerTap = 3",
     "kPacketLength = 10",
     "IOHIDDeviceSetReport",
     "kIOHIDReportTypeFeature",
     "kPacketLength - 1",
     "0x5a",
     "sendKeyStateMods:",
+    "sendConsumerTap:",
     "clearAllKeys",
     "hasExternalHardwareKeyboard",
     "logBridgeEvent(",
@@ -129,6 +135,7 @@ for marker in (
 for marker in (
     "@interface OPDTouchBridge : NSObject",
     "sendKeyStateMods:",
+    "sendConsumerTap:",
     "clearAllKeys",
     "syncLogicalPanelFrame:",
     "setTouchMode:",
