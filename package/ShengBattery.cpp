@@ -22,6 +22,7 @@
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -1057,6 +1058,24 @@ class ShengBattery : public IOPMPowerSource {
         }
         string(kIOPMPSBatteryHealthKey, s.health_good ? "Good" : "Check Battery");
         number("HealthConfidence", s.health_good ? kIOPMGoodValue : kIOPMPoorValue);
+        /* SPPowerDataType reads the power source's BatteryPacks[0].BatteryHealth
+         * dictionary.  Keep this in addition to the legacy flat keys above. */
+        if (OSArray *packs = OSArray::withCapacity(1)) {
+            if (OSDictionary *pack = OSDictionary::withCapacity(1)) {
+                if (OSDictionary *health = OSDictionary::withCapacity(2)) {
+                    dictNumber(health, "Battery Service State", s.health_good ? 0 : 1);
+                    if (maxCapPct > 0) dictNumber(health, "Maximum Capacity Percent", maxCapPct);
+                    pack->setObject("BatteryHealth", health);
+                    health->release();
+                }
+                packs->setObject(pack);
+                pack->release();
+            }
+            const OSSymbol *key = OSSymbol::withCString("BatteryPacks");
+            if (key) setPSProperty(key, packs);
+            OSSafeReleaseNULL(key);
+            packs->release();
+        }
         number("PermanentFailureStatus", 0);
         number("InstantAmperage", s.current_ma);
         if (s.voltage_mv > 0) {
