@@ -19,6 +19,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <IOKit/nvram/IONVRAMController.h>
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
@@ -145,6 +146,65 @@ class AppleSmartBatteryPack : public IOService {
     OSDeclareDefaultStructors(AppleSmartBatteryPack)
 };
 
+class AppleSmartBatteryBank : public IOService {
+    OSDeclareDefaultStructors(AppleSmartBatteryBank)
+};
+
+class ShengNvramController : public IONVRAMController {
+    OSDeclareDefaultStructors(ShengNvramController)
+    uint8_t *store = nullptr;
+    IOByteCount storeSize = 0x10000;
+public:
+    virtual bool init() APPLE_KEXT_OVERRIDE;
+    virtual void free() APPLE_KEXT_OVERRIDE;
+    virtual IOReturn read(IOByteCount offset, UInt8 *buffer, IOByteCount length) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn write(IOByteCount offset, UInt8 *buffer, IOByteCount length) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn select(uint32_t bank) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn eraseBank() APPLE_KEXT_OVERRIDE;
+    virtual void sync() APPLE_KEXT_OVERRIDE;
+};
+
+bool ShengNvramController::init() {
+    if (!IONVRAMController::init()) return false;
+    store = static_cast<uint8_t *>(IOMalloc(storeSize));
+    if (!store) return false;
+    bzero(store, storeSize);
+    return true;
+}
+
+void ShengNvramController::free() {
+    if (store) {
+        IOFree(store, (vm_size_t)storeSize);
+        store = nullptr;
+    }
+    IONVRAMController::free();
+}
+
+IOReturn ShengNvramController::read(IOByteCount offset, UInt8 *buffer, IOByteCount length) {
+    if (!store || !buffer || offset > storeSize || length > storeSize - offset) return kIOReturnBadArgument;
+    memcpy(buffer, store + offset, (size_t)length);
+    return kIOReturnSuccess;
+}
+
+IOReturn ShengNvramController::write(IOByteCount offset, UInt8 *buffer, IOByteCount length) {
+    if (!store || !buffer || offset > storeSize || length > storeSize - offset) return kIOReturnBadArgument;
+    memcpy(store + offset, buffer, (size_t)length);
+    return kIOReturnSuccess;
+}
+
+IOReturn ShengNvramController::select(uint32_t bank) {
+    return bank == 0u ? kIOReturnSuccess : kIOReturnBadArgument;
+}
+
+IOReturn ShengNvramController::eraseBank() {
+    if (!store) return kIOReturnNotReady;
+    bzero(store, storeSize);
+    return kIOReturnSuccess;
+}
+
+void ShengNvramController::sync() {
+}
+
 class ShengBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(ShengBattery)
     IOWorkLoop *loop = nullptr;
@@ -156,6 +216,8 @@ class ShengBattery : public IOPMPowerSource {
     volatile uint32_t channelUp = 0, channelChanged = 0, channelLost = 0;
     bool wasUp = false, published = false;
     AppleSmartBatteryPack *batteryPack = nullptr;
+    AppleSmartBatteryBank *batteryBank = nullptr;
+    ShengNvramController *nvramController = nullptr;
     int lastExternal = -1;  // the external power last published, -1 before a first reading
     uint32_t refreshes = 0;
     ShengBattmgr bm;
@@ -1005,6 +1067,7 @@ class ShengBattery : public IOPMPowerSource {
             dictNumber(bdata, "FullChargeCapacity", s.full_mah);
             dictNumber(bdata, "MaxCapacity", s.full_mah);
             dictNumber(bdata, "NominalChargeCapacity", s.full_mah);
+            dictNumber(bdata, "AppleRawMaxCapacity", s.full_mah);
         }
         if (s.raw_mah > 0) dictNumber(bdata, "RemainingCapacity", s.raw_mah);
         if (maxCapPct > 0) dictNumber(bdata, "MaximumCapacityPercent", maxCapPct);
@@ -1020,8 +1083,10 @@ class ShengBattery : public IOPMPowerSource {
     }
     void publishBatteryPack(const ShengBatterySnapshot &s, int maxCapPct) {
         AppleSmartBatteryPack *pack = batteryPack;
-        const bool fresh = pack == nullptr;
-        if (fresh) {
+        AppleSmartBatteryBank *bank = batteryBank;
+        const bool freshPack = pack == nullptr;
+        const bool freshBank = bank == nullptr;
+        if (freshPack) {
             pack = OSTypeAlloc(AppleSmartBatteryPack);
             if (!pack) return;
             if (!pack->init() || !pack->attach(this)) {
@@ -1032,14 +1097,42 @@ class ShengBattery : public IOPMPowerSource {
                 pack->setProperty("ID", id);
                 id->release();
             }
+            if (OSNumber *count = OSNumber::withNumber((unsigned long long)1, 32)) {
+                pack->setProperty("BankCount", count);
+                count->release();
+            }
+        }
+        if (freshBank) {
+            bank = OSTypeAlloc(AppleSmartBatteryBank);
+            if (!bank) {
+                if (freshPack) {
+                    pack->detach(this);
+                    pack->release();
+                }
+                return;
+            }
+            if (!bank->init() || !bank->attach(pack)) {
+                bank->release();
+                if (freshPack) {
+                    pack->detach(this);
+                    pack->release();
+                }
+                return;
+            }
+            if (OSNumber *id = OSNumber::withNumber((unsigned long long)0, 32)) {
+                bank->setProperty("ID", id);
+                id->release();
+            }
         }
         if (OSDictionary *bdata = buildBatteryData(s, maxCapPct)) {
             pack->setProperty("BatteryData", bdata);
+            bank->setProperty("BatteryData", bdata);
             bdata->release();
         }
-        const auto packNumber = [pack](const char *key, int64_t value) {
+        const auto packNumber = [pack, bank](const char *key, int64_t value) {
             if (OSNumber *n = OSNumber::withNumber((unsigned long long)value, 32)) {
                 pack->setProperty(key, n);
+                bank->setProperty(key, n);
                 n->release();
             }
         };
@@ -1050,9 +1143,13 @@ class ShengBattery : public IOPMPowerSource {
         if (s.design_mah > 0) packNumber("DesignCapacity", s.design_mah);
         packNumber("CycleCount", s.cycles);
         if (maxCapPct > 0) packNumber("MaximumCapacityPercent", maxCapPct);
-        if (fresh) {
+        if (freshPack) {
             pack->registerService();
             batteryPack = pack;
+        }
+        if (freshBank) {
+            bank->registerService();
+            batteryBank = bank;
         }
     }
     void publish() {
@@ -1508,6 +1605,18 @@ class ShengBattery : public IOPMPowerSource {
 
 public:
     bool startBattery() {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (!nvramController) {
+            nvramController = OSTypeAlloc(ShengNvramController);
+            if (nvramController && nvramController->init() &&
+                nvramController->attach(IOService::getPlatform())) {
+                nvramController->registerService();
+            } else if (nvramController) {
+                nvramController->release();
+                nvramController = nullptr;
+            }
+        }
+#endif
         sheng_battmgr_init(&bm);
         sheng_battmgr_ac_debounce_init(&acDebounce);
         sheng_charge_cell_init(&chargeCell);
@@ -1567,6 +1676,8 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService)
+OSDefineMetaClassAndStructors(AppleSmartBatteryBank, IOService)
+OSDefineMetaClassAndStructors(ShengNvramController, IONVRAMController)
 OSDefineMetaClassAndStructors(ShengBattery, IOPMPowerSource)
 
 // Called by BatteryProbe.cpp once this file's classes are registered.
