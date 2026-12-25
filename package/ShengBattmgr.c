@@ -753,14 +753,9 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
     } else {
         s->soh = 0;
     }
-    if (s->soh > 0) {
-        s->max_capacity_percent = s->soh;
-    } else if (s->full_mah > 0 && s->design_mah > 0) {
-        int mcp = (int)(((int64_t)s->full_mah * 100 + s->design_mah / 2) / s->design_mah);
-        s->max_capacity_percent = mcp < 1 ? 1 : mcp > 100 ? 100 : mcp;
-    } else {
-        s->max_capacity_percent = 0;
-    }
+    s->max_capacity_percent = s->soh > 0
+        ? s->soh
+        : sheng_battmgr_max_capacity_percent(s->full_mah, s->design_mah);
     /* POWER_SUPPLY_HEALTH: 0 UNKNOWN, 1 GOOD, 11 WARM, 12 COOL are normal; other codes or <80% capacity indicate Check Battery. */
     const int bad_hw_health = s->health_valid &&
         s->health != 0 && s->health != 1 && s->health != 11 && s->health != 12;
@@ -768,6 +763,33 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
     s->health_good = !(bad_hw_health || degraded_soh);
 #undef HAS
 #undef V
+}
+
+int sheng_battmgr_max_capacity_percent(int full_mah, int design_mah)
+{
+    if (full_mah <= 0 || design_mah <= 0) return 0;
+    const int pct = (int)(((int64_t)full_mah * 100 + design_mah / 2) / design_mah);
+    return pct < 1 ? 1 : pct > 100 ? 100 : pct;
+}
+
+const char *sheng_battmgr_adapter_description(uint32_t adapter_family)
+{
+    switch (adapter_family) {
+    case 0xe000400bu: return "wireless charger";
+    case 0xe000400au: return "pd charger";
+    case 0xe0004004u:
+    case 0xe0004009u: return "usb charger";
+    case 0xe0004000u:
+    case 0xe0004005u: return "usb host";
+    default: return "unknown";
+    }
+}
+
+uint32_t sheng_battmgr_adapter_power_tier(int adapter_watts)
+{
+    if (adapter_watts <= 0) return 0u;
+    if (adapter_watts <= 7) return 1u;
+    return 2u;
 }
 
 void sheng_battmgr_ac_debounce_init(ShengAcDebounce *d)

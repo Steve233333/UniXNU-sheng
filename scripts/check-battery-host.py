@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host tests of the battery manager codec, refresh cycle, AC sync/debounce, health metadata and charge limit."""
+import os
 import subprocess
 import sys
 import tempfile
@@ -23,13 +24,40 @@ REQUIRED_BATTERY_TOKENS = (
     'setAtWarnLevel(',
     'setAdapterInfo(',
     'setSerial(',
+    'class AppleSmartBattery : public IOPMPowerSource',
     'kIOPMPSBatteryHealthKey',
+    'kIOPMGoodValue',
+    'kIOPMPoorValue',
     '"PermanentFailureStatus"',
     '"MaximumCapacityPercent"',
+    '"HealthConfidence"',
+    '"AppleRawBatteryVoltage"',
+    '"BootVoltage"',
+    '"AvgTimeToEmpty"',
+    '"AvgTimeToFull"',
+    '"BestAdapterIndex"',
+    '"UpdateTime"',
+    '"VirtualTemperature"',
     '"BatteryData"',
+    '"CycleCount"',
+    '"DesignCapacity"',
+    '"FullChargeCapacity"',
+    '"MaxCapacity"',
+    '"NominalChargeCapacity"',
+    '"StateOfCharge"',
+    '"Voltage"',
+    '"Flags"',
+    '"Serial"',
     '"ChargerData"',
     '"NotChargingReason"',
     '"SlowChargingReason"',
+    '"AdapterPowerTier"',
+    'sheng_battmgr_adapter_description',
+    'sheng_battmgr_adapter_power_tier',
+    'sheng_battmgr_max_capacity_percent',
+    'clock_get_calendar_nanotime',
+    'dictNumber(',
+    'initSerial()',
     '0x400000u',
     'setExternalChargeCapable(s.external && !s.charge_inhibited)',
     'BmSmartChg',
@@ -39,7 +67,7 @@ REQUIRED_BATTERY_TOKENS = (
     'sheng_charge_ucsi_remaining_ms',
     'sheng_charge_ucsi_should_reconnect',
     'maybeStartUcsi(true)',
-    'const int auth_type = xm_pd ? real_type : (pd_sink ? 6 : 5);',
+    'const int auth_type = xm_pd ? real_type : (pd_sink ? 6 : (hvdcp ? 5 : 1));',
 )
 
 battery_src = (PACKAGE / 'ShengBattery.cpp').read_text()
@@ -55,7 +83,8 @@ if 'put32(out + 16, SHENG_BATTMGR_SMART_CHG)' not in battmgr_src:
 
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'battmgr-host'
-    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
+    sanitize = [] if os.environ.get('SHENG_NO_SANITIZE') == '1' else ['-fsanitize=address,undefined']
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', *sanitize,
                     str(PACKAGE / 'tests/battmgr_host.c'), str(PACKAGE / 'ShengBattmgr.c'), '-o', str(exe)], check=True)
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip()
 print(f'{out} (+ {len(REQUIRED_BATTERY_TOKENS)} ShengBattery.cpp contract checks)')

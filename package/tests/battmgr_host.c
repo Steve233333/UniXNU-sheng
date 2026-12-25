@@ -851,6 +851,32 @@ int main(void)
         CHECK(!b.limit_due);
     }
 
+    /* AppleSmartBattery health, adapter description and power-tier helpers. */
+    {
+        CHECK(sheng_battmgr_max_capacity_percent(9058, 9800) == 92);
+        CHECK(sheng_battmgr_max_capacity_percent(9800, 9800) == 100);
+        CHECK(sheng_battmgr_max_capacity_percent(12000, 9800) == 100);
+        CHECK(sheng_battmgr_max_capacity_percent(20, 10000) == 1);
+        CHECK(sheng_battmgr_max_capacity_percent(0, 9800) == 0);
+        CHECK(sheng_battmgr_max_capacity_percent(9058, 0) == 0);
+        CHECK(sheng_battmgr_max_capacity_percent(-1, 9800) == 0);
+        CHECK(sheng_battmgr_max_capacity_percent(9058, -1) == 0);
+        CHECK(strcmp(sheng_battmgr_adapter_description(0xe000400au), "pd charger") == 0);
+        CHECK(strcmp(sheng_battmgr_adapter_description(0xe000400bu), "wireless charger") == 0);
+        CHECK(strcmp(sheng_battmgr_adapter_description(0xe0004004u), "usb charger") == 0);
+        CHECK(strcmp(sheng_battmgr_adapter_description(0xe0004009u), "usb charger") == 0);
+        CHECK(strcmp(sheng_battmgr_adapter_description(0xe0004000u), "usb host") == 0);
+        CHECK(strcmp(sheng_battmgr_adapter_description(0xe0004005u), "usb host") == 0);
+        CHECK(strcmp(sheng_battmgr_adapter_description(0xe0004007u), "unknown") == 0);
+        CHECK(sheng_battmgr_adapter_power_tier(0) == 0u);
+        CHECK(sheng_battmgr_adapter_power_tier(-5) == 0u);
+        CHECK(sheng_battmgr_adapter_power_tier(1) == 1u);
+        CHECK(sheng_battmgr_adapter_power_tier(7) == 1u);
+        CHECK(sheng_battmgr_adapter_power_tier(8) == 2u);
+        CHECK(sheng_battmgr_adapter_power_tier(65) == 2u);
+        CHECK(sheng_battmgr_adapter_power_tier(120) == 2u);
+    }
+
     printf("PASS battery manager: %u checks\n", checks);
     return 0;
 }

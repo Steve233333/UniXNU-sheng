@@ -189,6 +189,12 @@ void sheng_battmgr_timeout(ShengBattmgr *b);
 int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length);
 /* The power source values from the fields read so far. */
 void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s);
+/* Rounded battery health percentage (1..100) from full/design mAh, or 0 if unavailable. */
+int sheng_battmgr_max_capacity_percent(int full_mah, int design_mah);
+/* Human-readable AdapterDetails Description matching AppleSmartBattery conventions. */
+const char *sheng_battmgr_adapter_description(uint32_t adapter_family);
+/* AppleSmartBattery AdapterDetails AdapterPowerTier buckets. */
+uint32_t sheng_battmgr_adapter_power_tier(int adapter_watts);
 
 void sheng_battmgr_ac_debounce_init(ShengAcDebounce *d);
 int sheng_battmgr_ac_debounce(ShengAcDebounce *d, int external_known, int raw_external,
