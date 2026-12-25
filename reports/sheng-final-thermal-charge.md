@@ -448,3 +448,54 @@ is persistently booting from `boot_b`; because `slot-successful:b` is set,
 ABL will not consume the retry counter on subsequent cold boots. The old known
 good capsule image remains backed up beside the final artifact as
 `backup/boot_b-current-capsule.img`.
+
+## 2026-12-25 native AppleSmartBattery interface bridge (candidate, not flashed)
+
+Commit `5731bf50` (`fix(battery): publish native AppleSmartBattery interfaces`)
+replaces the limited battery publication path with the standard
+`AppleSmartBattery` service interface:
+
+- the `IOPMPowerSource` subclass is now named `AppleSmartBattery`, matching
+  `unixnu-power-bridge` and native macOS battery clients (the final prelink
+  metadata does not load the original `AppleSmartBatteryManager`, so there is
+  no class-name collision);
+- real cell health is published as both top-level `MaximumCapacityPercent`
+  and `BatteryData.MaximumCapacityPercent`; with the device's measured
+  `9058/9800 mAh` cells the rounded value is **92%**, not 0%;
+- `BatteryData` now carries `CycleCount`, `DesignCapacity`,
+  `FullChargeCapacity`, `MaxCapacity`, `NominalChargeCapacity`,
+  `MaximumCapacityPercent`, `StateOfCharge`, `Voltage`, `Flags`,
+  `PermanentFailureStatus`, and the chip-ID-derived `Serial`;
+- `ChargerData`, `AdapterDetails` (`Description`, `AdapterPowerTier`,
+  `FamilyCode`, Watts, voltage and current), `HealthConfidence`,
+  `AppleRawBatteryVoltage`, `BootVoltage`, `AvgTimeToEmpty`, `AvgTimeToFull`,
+  `BestAdapterIndex`, `UpdateTime`, `Temperature`, and `VirtualTemperature`
+  are published with unavailable values omitted rather than fabricated;
+- missing or invalid `BmSoh` falls back to rounded `full_mah / design_mah`,
+  and invalid capacity inputs remain unknown (0) rather than reporting 100%.
+
+Host coverage: `19306` battery-manager checks plus `58` source contract
+checks, including `9058/9800 -> 92`, clamping, and adapter
+description/power-tier mappings. The full 4 KiB kernel, package, payload and
+boot image were rebuilt against macOS 27.3 `26C5035r`; the image also contains
+the merged single-layer display and stale-lid-summary sleep fixes.
+
+Artifact directory:
+`/Volumes/Untitled/sheng-local-build-20261222/artifacts/battery-bridge-20261225`
+
+- Boot image: `boot-8gb-4k-battery-bridge.img`
+  - bytes: 71,585,792
+  - SHA-256:
+    `2e01512be8431b5f789bb9aa4600c326e83ae52ac9e1af046cca1f733143708b`
+- Kernel Mach-O SHA-256:
+  `f6a7d8a192c15f622d521f7731dcf9aa0badcfbcc7192a38e133e9d8cdd56a1e`
+- Payload image SHA-256:
+  `857a0e3e011b38a84ada842da13a58f486808ef6ba6abef64d837152b954d1c0`
+- Data seed SHA-256 unchanged:
+  `05d8b9a52a096236366173985a4db65adcee56468ed19225e70ed4164ff8cecf`
+- `verify-sheng-boot.py`: PASS, including
+  `locationd,a99070,80e26b39,20008052` in `kernel.macho.adt`.
+
+This candidate has **not** yet been started with `fastboot boot` or written
+to `boot_b`; `boot_b` still contains the earlier persistent image
+`91e0e939…`.
