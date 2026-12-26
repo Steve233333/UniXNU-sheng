@@ -69,6 +69,11 @@ typedef struct {
     uint32_t pump_bus_current_ma;
     uint8_t pump_bus_known;
     uint32_t sdp_limit_ua;
+    /* Official Xiaomi charging PID output (ShengChargeThermal), applied to
+     * PD/PPS/MiPPS routes so the AP asks up to 22 A and lets ADSP arbitrate. */
+    uint32_t thermal_fcc_ua;
+    uint8_t thermal_level;
+    uint8_t thermal_policy_present;
     uint64_t now_ms;
 } ShengChargeControllerInput;
 
@@ -249,9 +254,19 @@ static inline void sheng_charge_controller_step(ShengChargeCellState *cellState,
         (in->flags & SHENG_CHARGE_FACT_PUMP_UNVERIFIED) != 0u;
     const uint8_t gaugeVerified =
         (in->flags & SHENG_CHARGE_FACT_GAUGE_VERIFIED) != 0u;
+    const uint8_t officialThermalRoute =
+        route == SHENG_CHARGE_ROUTE_PD || route == SHENG_CHARGE_ROUTE_PD_DRP ||
+        route == SHENG_CHARGE_ROUTE_PPS || route == SHENG_CHARGE_ROUTE_MIPPS;
     uint8_t level = cell.thermal_level > 15u ? 15u : cell.thermal_level;
+    if (officialThermalRoute && in->thermal_policy_present &&
+        in->thermal_level > level)
+        level = in->thermal_level > 15u ? 15u : in->thermal_level;
     if (pumpUnverified && level < 7u) level = 7u;
-    uint32_t protocolFcc = sheng_charge_controller_protocol_fcc(route, level);
+    uint32_t protocolFcc = officialThermalRoute && in->thermal_policy_present
+                               ? in->thermal_fcc_ua
+                               : sheng_charge_controller_protocol_fcc(route, level);
+    if (protocolFcc < SHENG_CC_FCC_MIN_UA) protocolFcc = SHENG_CC_FCC_MIN_UA;
+    if (protocolFcc > SHENG_CC_FCC_MAX_UA) protocolFcc = SHENG_CC_FCC_MAX_UA;
     uint32_t fcc = cell.fcc_ua < protocolFcc ? cell.fcc_ua : protocolFcc;
     if (!gaugeVerified && highPowerRoute && fcc > 4920000u)
         fcc = 4920000u;

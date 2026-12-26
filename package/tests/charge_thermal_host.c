@@ -13,6 +13,7 @@
 #include "../ShengChargeCell.h"
 #include "../ShengChargeController.h"
 #include "../ShengChargePump.h"
+#include "../ShengChargeThermal.h"
 
 static unsigned g_checks;
 #define CHECK(expr) do { \
@@ -48,7 +49,7 @@ static void test_cell_ignores_system_heat(void)
     sheng_charge_cell_init(&st);
     sheng_charge_cell_step(&st, &in, &out);
     CHECK(out.temp_region == SHENG_CC_REGION_NORMAL);
-    CHECK(out.fcc_ua == 12100000u);
+    CHECK(out.fcc_ua == 22000000u);
     CHECK(out.thermal_level == 0u);
     CHECK(out.allow_fast == 1u);
     CHECK(out.allow_pump == 1u);
@@ -60,13 +61,13 @@ static void test_cell_ignores_system_heat(void)
     in.quiet_mc = 35100;
     in.charger0_mc = 44100;
     sheng_charge_cell_step(&st, &in, &out);
-    CHECK(out.fcc_ua == 12100000u && out.allow_pump && out.thermal_level == 0u);
+    CHECK(out.fcc_ua == 22000000u && out.allow_pump && out.thermal_level == 0u);
 
     /* Even near the absolute skin guard, a normal cell temperature remains
      * eligible until the guard actually crosses its 55 C threshold. */
     in.quiet_mc = 54900;
     sheng_charge_cell_step(&st, &in, &out);
-    CHECK(out.allow_pump && out.thermal_level == 0u && out.fcc_ua == 12100000u);
+    CHECK(out.allow_pump && out.thermal_level == 0u && out.fcc_ua == 22000000u);
 
     in.quiet_mc = 55000;
     sheng_charge_cell_step(&st, &in, &out);
@@ -79,7 +80,7 @@ static void test_cell_ignores_system_heat(void)
 
     in.quiet_mc = 50000;
     sheng_charge_cell_step(&st, &in, &out);
-    CHECK(out.allow_fast && out.allow_pump && out.thermal_level == 0u && out.fcc_ua == 12100000u);
+    CHECK(out.allow_fast && out.allow_pump && out.thermal_level == 0u && out.fcc_ua == 22000000u);
 }
 
 static ShengChargeCellOutput cell_at(int32_t mc)
@@ -104,8 +105,8 @@ static void test_stock_jeita_and_hysteresis(void)
     CHECK(cell_at(10000).fcc_ua == 4920000u);
     CHECK(cell_at(10001).fcc_ua == 7872000u);
     CHECK(cell_at(15000).fcc_ua == 7872000u);
-    CHECK(cell_at(15001).fcc_ua == 12100000u && cell_at(15001).allow_pump);
-    CHECK(cell_at(47900).fcc_ua == 12100000u && cell_at(47900).allow_pump);
+    CHECK(cell_at(15001).fcc_ua == 22000000u && cell_at(15001).allow_pump);
+    CHECK(cell_at(47900).fcc_ua == 22000000u && cell_at(47900).allow_pump);
     CHECK(cell_at(48000).fcc_ua == 4920000u && !cell_at(48000).allow_pump);
     CHECK(cell_at(58000).fcc_ua == 4920000u && !cell_at(58000).allow_pump);
     CHECK(cell_at(58001).fcc_ua == 300000u && !cell_at(58001).allow_fast);
@@ -217,7 +218,7 @@ static void test_soc_voltage_full_and_cycles(void)
     in.soc_pct = 85;
     in.battery_mv = 4200;
     sheng_charge_cell_step(&st, &in, &out);
-    CHECK(out.fcc_ua == 12100000u && out.allow_fast);
+    CHECK(out.fcc_ua == 22000000u && out.allow_fast);
 
     in = normal_cell();
     in.cycles = 401;
@@ -262,8 +263,8 @@ static void test_routes_tables_and_pump_gate(void)
     sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
     CHECK(out.route == SHENG_CHARGE_ROUTE_HVDCP);
     CHECK(out.control_flags == (SHENG_CHARGE_CONTROL_FRESH | SHENG_CHARGE_CONTROL_WRITE));
-    CHECK(out.cell_fcc_ua == 12100000u && out.protocol_fcc_ua == 12300000u);
-    CHECK(out.fcc_ua == 12100000u && out.allow_pump && out.pump_verified);
+    CHECK(out.cell_fcc_ua == 22000000u && out.protocol_fcc_ua == 12300000u);
+    CHECK(out.fcc_ua == 12300000u && out.allow_pump && out.pump_verified);
     CHECK(out.icl_due && out.icl_port == 0x84 && out.icl_target_ua == 2000000u);
 
     in.icl_in_flight = 1u;
@@ -357,6 +358,27 @@ static void test_routes_tables_and_pump_gate(void)
     sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
     CHECK(out.route == SHENG_CHARGE_ROUTE_MIPPS && out.allow_pump);
 
+    /* On MiPPS, the official Xiaomi PID supplies the FCC request (up to
+     * 22 A) and thermal level; ADSP remains the final ceiling. */
+    sheng_charge_cell_init(&cell);
+    sheng_charge_controller_init(&ctrl);
+    in = hv_input();
+    in.usb_adapter = 8;
+    in.usb_real_type = 8;
+    in.flags |= SHENG_CHARGE_FACT_AUTH_VERIFIED;
+    in.thermal_policy_present = 1u;
+    in.thermal_fcc_ua = 22000000u;
+    in.thermal_level = 3u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.route == SHENG_CHARGE_ROUTE_MIPPS);
+    CHECK(out.cell_fcc_ua == 22000000u && out.protocol_fcc_ua == 22000000u);
+    CHECK(out.fcc_ua == 22000000u && out.thermal_level == 3u && out.allow_pump);
+
+    /* Validation can never exceed the official 22 A request ceiling. */
+    in.thermal_fcc_ua = 30000000u;
+    sheng_charge_controller_step(&cell, &ctrl, &cellIn, &in, &out);
+    CHECK(out.protocol_fcc_ua == 22000000u && out.fcc_ua == 22000000u);
+
     sheng_charge_controller_init(&ctrl);
     in = hv_input();
     in.usb_adapter = 2;
@@ -439,15 +461,32 @@ static void test_routes_tables_and_pump_gate(void)
     sheng_charge_pump_step(&pump, &pin, &pout);
     CHECK(pump.verification_failed && pump.verification_failures == 1u &&
           pout.blocked_by_verification && !pout.active && !pout.request_cpu_assertion);
+
+    /* A later fresh observation may confirm the failure was false: one sample
+     * is not enough, two consecutive samples restore the verified path. */
     pin.pump_bus_current_ma = 2100u;
     pin.now_ms = 100000u;
     sheng_charge_pump_step(&pump, &pin, &pout);
-    CHECK(pump.verification_failed && pout.blocked_by_verification && !pout.active);
+    CHECK(pump.verification_failed && pump.recovery_streak == 1u &&
+          pout.blocked_by_verification && !pout.active);
+    pin.now_ms = 102000u;
+    sheng_charge_pump_step(&pump, &pin, &pout);
+    CHECK(!pump.verification_failed && pump.verification_recoveries == 1u &&
+          pump.recovery_streak == 0u && pout.active && pout.verified_delivery &&
+          pout.request_cpu_assertion);
+
+    /* Re-arm the timer with absent delivery, confirm a second failure, then
+     * show that a new route/cable generation still clears the latch. */
+    pin.pump_bus_current_ma = 20u;
+    pin.now_ms = 150000u;
+    sheng_charge_pump_step(&pump, &pin, &pout);
+    CHECK(!pump.verification_failed && !pout.verified_delivery && pump.pending_verification);
     pin.now_ms = 180000u;
     sheng_charge_pump_step(&pump, &pin, &pout);
-    CHECK(pump.verification_failed && pout.blocked_by_verification && !pout.active);
-    /* A new route/cable generation clears the latch and may verify again. */
+    CHECK(pump.verification_failed && pump.verification_failures == 2u &&
+          pout.blocked_by_verification && !pout.active);
     pin.route = SHENG_CHARGE_ROUTE_PD;
+    pin.pump_bus_current_ma = 2100u;
     pin.now_ms = 200000u;
     sheng_charge_pump_step(&pump, &pin, &pout);
     CHECK(!pump.verification_failed && pout.active && pout.request_cpu_assertion &&
@@ -459,6 +498,46 @@ static void test_routes_tables_and_pump_gate(void)
     pin.pump_bus_current_ma = 20u;
     sheng_charge_pump_step(&pump, &pin, &pout);
     CHECK(pout.active && !pout.verified_delivery && pump.pending_verification);
+}
+
+static void test_official_charging_pid(void)
+{
+    ShengChargeThermal st;
+    ShengCtInput in = {};
+    ShengCtOutput out = {};
+    sheng_ct_init(&st);
+    in.battery_mc = 26400;
+    in.quiet_mc = 29116;
+    in.cpu_mc = 30000;
+    in.wifi_mc = 30000;
+    in.charger0_mc = 36800;
+    in.usb_mc = 24844;
+    in.board_valid = 1u;
+    in.usb_valid = 1u;
+    in.external = 1u;
+    in.panel_off = 0u;
+    in.gpu_busy_pm = 0u;
+    in.dt_ms = SHENG_CT_POLL_MS;
+    in.max_level = 15u;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.fcc_ua == SHENG_CT_FCC_DEFAULT_UA);
+    CHECK(out.thermal_level == 0u && out.jeita_tier == 0u && !out.usb_hot);
+    CHECK(out.virtual_mc == 28217);
+
+    /* JEITA remains a hard safety backstop even when PID requests 22 A. */
+    sheng_ct_init(&st);
+    in.battery_mc = 45000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.jeita_tier == 1u && out.fcc_ua == 1000000u && out.thermal_level >= 14u);
+
+    sheng_ct_init(&st);
+    in.battery_mc = 46000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.jeita_tier == 2u && out.fcc_ua == 500000u && out.thermal_level == 15u);
+    sheng_ct_init(&st);
+    in.battery_mc = 47000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.jeita_tier == 3u && out.fcc_ua == 300000u);
 }
 
 static void test_hvdcp_restore_does_not_loop(void)
@@ -556,6 +635,7 @@ int main(void)
     test_safety_sensors_and_fallback();
     test_soc_voltage_full_and_cycles();
     test_routes_tables_and_pump_gate();
+    test_official_charging_pid();
     test_hvdcp_restore_does_not_loop();
     test_battmgr_low_level_input_limit();
     printf("PASS %u charging architecture checks\n", g_checks);

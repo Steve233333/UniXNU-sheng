@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Xiaomi sheng cell-side charging envelope.
+/* Xiaomi sheng cell-side charging envelope and hard safety guards.
  *
- * Values come from the stock sheng DTBO xm_battmngr node:
- *   xm,fcc-max-ua             = 12.3 A
+ * Alongside the stock sheng DTBO xm_battmngr node values:
+ *   xm,fcc-max-ua             = 12.3 A (ADSP ceiling; the AP official PID requests up to 22 A)
  *   xm,icl-max-ua             = 2.8 A
  *   xm,ffc_cv                 = 4.53 V
  *   xm,charger-jeita-fcc-ranges:
@@ -10,10 +10,13 @@
  *      10.1..15 C 7872 mA, 15.1..47.9 C 12100 mA, 48..58 C 4920 mA.
  *   xm,charger-jeita-fv-ranges: 4.48 V, dropping to 4.10 V in 48..58 C.
  *
- * The system CPU/GPU/quiet temperatures are deliberately absent.  They drive
- * ShengThermal and the macOS power policy; they never reduce charging current.
- * Only raw cell temperature, SoC, cell voltage and the connector/board safety
- * thermistors can affect this policy. */
+ * The normal 15.1..47.9 C band uses the official Xiaomi charging-PID request
+ * ceiling (22 A) so the AP no longer duplicates the ADSP's lower hardware
+ * ceiling.  ADSP still enforces its own xm,fcc-max-ua / thermal limits and
+ * reports the actual ACK.  Cold/hot JEITA regions, NTC guards, SoC/voltage
+ * taper and full-charge latch remain hard AP-side safety bounds.
+ * The system CPU/GPU thermal-pressure state is deliberately absent: it drives
+ * ShengThermal performance limits only and never writes charging policy. */
 #ifndef SHENG_CHARGE_CELL_H
 #define SHENG_CHARGE_CELL_H
 
@@ -24,7 +27,7 @@ extern "C" {
 #endif
 
 #define SHENG_CC_TEMP_NONE             ((int32_t)-2147483647 - 1)
-#define SHENG_CC_FCC_MAX_UA            12300000u
+#define SHENG_CC_FCC_MAX_UA            22000000u
 #define SHENG_CC_FCC_MIN_UA            300000u
 #define SHENG_CC_FCC_FALLBACK_UA       500000u
 #define SHENG_CC_ICL_HV_MAX_UA         2800000u
@@ -174,7 +177,7 @@ static inline uint32_t sheng_charge_cell_region_fcc_ua(uint8_t region)
     static const uint32_t fcc[8] = {
         SHENG_CC_FCC_MIN_UA,
         984000u, 1968000u, 4920000u,
-        7872000u, 12100000u, 4920000u,
+        7872000u, SHENG_CC_FCC_MAX_UA, 4920000u,
         SHENG_CC_FCC_MIN_UA
     };
     return region < 8u ? fcc[region] : SHENG_CC_FCC_MIN_UA;

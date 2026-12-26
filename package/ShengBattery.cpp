@@ -41,6 +41,7 @@ extern "C" {
 #include "ShengChargeCell.h"
 #include "ShengChargeController.h"
 #include "ShengChargePump.h"
+#include "ShengChargeThermal.h"
 #include "ShengChargePolicy.h"
 #include "ShengPowerPolicy.h"
 #include "ThermalProbe.h"
@@ -235,18 +236,23 @@ class ShengBattery : public IOPMPowerSource {
     ShengChargeCellState chargeCell = {};
     ShengChargeControllerState chargeCtrl = {};
     ShengChargePumpState chargePump = {};
+    ShengChargeThermal chargeThermalState = {};
     ShengChargeCellInput lastCellInput = {};
     ShengChargeControllerOutput lastChargeOut = {};
     ShengChargePumpOutput lastPumpOut = {};
     IOPMDriverAssertionID chargeAssertion = 0;
     bool chargeFresh = true;
     uint64_t lastBoardReadMs = 0;
+    uint64_t lastChargeThermalMs = 0;
     IOTimerEventSource *chargeThermalTimer = nullptr;
     uint64_t lastChargeTickMs = 0;
     uint32_t adc5FaultTotal = 0, chargeTicks = 0;
     uint8_t lastChargeLevel = 0xffu, lastChargeRoute = 0xffu;
     uint32_t lastChargeFccMa = 0xffffffffu, lastChargeReason = 0xffffffffu;
     uint8_t lastPumpFlags = 0xffu;
+    uint8_t lastCtProfile = 0xffu, lastCtLevel = 0xffu, lastCtJeita = 0xffu;
+    uint8_t lastCtUsbHot = 0xffu, lastCtFallback = 0xffu;
+    uint32_t lastCtFccMa = 0xffffffffu;
     ShengChargeAuth auth;
     bool chargeAuthEnabled = true;
     bool cableKnown = false, usbDisconnected = false;
@@ -710,9 +716,11 @@ class ShengBattery : public IOPMPowerSource {
             sheng_charge_cell_init(&chargeCell);
             sheng_charge_controller_init(&chargeCtrl);
             sheng_charge_pump_init(&chargePump);
+            sheng_ct_init(&chargeThermalState);
             lastCellInput = {};
             lastChargeOut = {};
             lastPumpOut = {};
+            lastChargeThermalMs = 0;
             lastChargeTickMs = 0;
             syncChargePowerAssertion(false);
             recordChargeThermalStats();
@@ -741,7 +749,59 @@ class ShengBattery : public IOPMPowerSource {
         if (s.fully_charged) cellIn.flags |= SHENG_CC_IN_FULL;
         lastCellInput = cellIn;
 
+        /* Official Xiaomi charging PID (SIC-BAT / CHG_ONLY-SIC-BAT).  It
+         * requests up to 22 A; ADSP still enforces xm,fcc-max-ua and the
+         * BQ2597x hardware limits and reports the actual FCC ACK.  GPU busy is
+         * intentionally not fed here so system performance load cannot switch
+         * charging into TGAME throttling; board NTC temperatures and cell
+         * JEITA remain physical safety inputs. */
+        ShengCtInput ctIn = {};
+        ctIn.battery_mc = s.temperature_valid ? (int32_t)s.temperature * 10 : SHENG_CT_TEMP_NONE;
+        ctIn.quiet_mc = (lastBoardTherms.valid_mask & SHENG_ADC5_BIT_QUIET)
+                            ? lastBoardTherms.quiet_mc : SHENG_CT_TEMP_NONE;
+        ctIn.cpu_mc = (lastBoardTherms.valid_mask & SHENG_ADC5_BIT_CPU)
+                          ? lastBoardTherms.cpu_mc : SHENG_CT_TEMP_NONE;
+        ctIn.wifi_mc = (lastBoardTherms.valid_mask & SHENG_ADC5_BIT_WIFI)
+                           ? lastBoardTherms.wifi_mc : SHENG_CT_TEMP_NONE;
+        ctIn.charger0_mc = (lastBoardTherms.valid_mask & SHENG_ADC5_BIT_CHG0)
+                               ? lastBoardTherms.charger0_mc : SHENG_CT_TEMP_NONE;
+        ctIn.usb_mc = (lastBoardTherms.valid_mask & SHENG_ADC5_BIT_USB)
+                          ? lastBoardTherms.usb_mc : SHENG_CT_TEMP_NONE;
+        ctIn.board_valid = (lastBoardTherms.valid_mask & SHENG_ADC5_MASK_VIRTUAL) ==
+                           SHENG_ADC5_MASK_VIRTUAL ? 1u : 0u;
+        ctIn.usb_valid = (lastBoardTherms.valid_mask & SHENG_ADC5_BIT_USB) ? 1u : 0u;
+        ctIn.external = 1u;
+        ctIn.panel_off = (&native_legacy_panel_off &&
+                          __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+        ctIn.gpu_busy_pm = 0u;
+        ctIn.dt_ms = (lastChargeThermalMs != 0u && now >= lastChargeThermalMs)
+                         ? (uint32_t)((now - lastChargeThermalMs) > 60000u
+                                          ? 60000u : (now - lastChargeThermalMs))
+                         : SHENG_CT_POLL_MS;
+        ctIn.max_level = sheng_battmgr_thermal_level_max(&bm);
+        lastChargeThermalMs = now;
+        ShengCtOutput ctOut = {};
+        sheng_ct_step(&chargeThermalState, &ctIn, &ctOut);
+        const uint32_t ctFccMa = ctOut.fcc_ua / 1000u;
+        if (ctOut.profile != lastCtProfile || ctOut.thermal_level != lastCtLevel ||
+            ctFccMa != lastCtFccMa || ctOut.jeita_tier != lastCtJeita ||
+            ctOut.usb_hot != lastCtUsbHot || ctOut.sensor_fallback != lastCtFallback) {
+            lastCtProfile = ctOut.profile;
+            lastCtLevel = ctOut.thermal_level;
+            lastCtFccMa = ctFccMa;
+            lastCtJeita = ctOut.jeita_tier;
+            lastCtUsbHot = ctOut.usb_hot;
+            lastCtFallback = ctOut.sensor_fallback;
+            IOLog("sheng battery: charge-thermal prof=%u v=%d lvl=%u fcc=%umA jeita=%u fb=%u\n",
+                  (unsigned)ctOut.profile, (int)ctOut.virtual_mc,
+                  (unsigned)ctOut.thermal_level, (unsigned)ctFccMa,
+                  (unsigned)ctOut.jeita_tier, (unsigned)ctOut.sensor_fallback);
+        }
+
         ShengChargeControllerInput in = {};
+        in.thermal_fcc_ua = ctOut.fcc_ua;
+        in.thermal_level = ctOut.thermal_level;
+        in.thermal_policy_present = 1u;
         const bool onlineValid = ((bm.valid >> BmUsbOnline) & 1u) != 0u;
         const bool online = onlineValid && bm.value[BmUsbOnline] != 0;
         const bool statusValid = ((bm.valid >> BmStatus) & 1u) != 0u;
@@ -1411,6 +1471,8 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_charge_cell_init(&self->chargeCell);
                 sheng_charge_controller_init(&self->chargeCtrl);
                 sheng_charge_pump_init(&self->chargePump);
+                sheng_ct_init(&self->chargeThermalState);
+                self->lastChargeThermalMs = 0;
                 self->chargeFresh = false;
                 self->syncChargePowerAssertion(false);
                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
@@ -1469,6 +1531,8 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_charge_cell_init(&self->chargeCell);
                 sheng_charge_controller_init(&self->chargeCtrl);
                 sheng_charge_pump_init(&self->chargePump);
+                sheng_ct_init(&self->chargeThermalState);
+                self->lastChargeThermalMs = 0;
                 self->chargeFresh = false;
                 self->syncChargePowerAssertion(false);
                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
@@ -1492,6 +1556,8 @@ class ShengBattery : public IOPMPowerSource {
             self->lastChargeTickMs = 0;
             sheng_charge_controller_init(&self->chargeCtrl);
             sheng_charge_pump_init(&self->chargePump);
+            sheng_ct_init(&self->chargeThermalState);
+            self->lastChargeThermalMs = 0;
             self->syncChargePowerAssertion(false);
             if (self->wasUp) {
                 if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
@@ -1622,6 +1688,7 @@ public:
         sheng_charge_cell_init(&chargeCell);
         sheng_charge_controller_init(&chargeCtrl);
         sheng_charge_pump_init(&chargePump);
+        sheng_ct_init(&chargeThermalState);
         chargeFresh = false;
         uint32_t authentication = 1;
         PE_parse_boot_argn("charge-auth", &authentication, sizeof authentication);

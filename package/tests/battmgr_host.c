@@ -877,6 +877,35 @@ int main(void)
         CHECK(sheng_battmgr_adapter_power_tier(120) == 2u);
     }
 
+    /* MiPPS/PD/PPS attachments must poll the same board pump telemetry as
+     * HVDCP Class B.  Without this, live pump verification sees no fields. */
+    {
+        board_answers = 1;
+        board[0x07] = 8;
+        board[0x1b] = 1; board[0x1c] = 1;
+        board[0x1d] = 782; board[0x1e] = 653;
+        board[0x20] = 15837; board[0x23] = 3921;
+        usb[0] = 1; usb[6] = 8; usb[7] = 8;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_refresh(&b, 1);
+        run_cycle(&b);
+        CHECK((b.valid & (UINT64_C(1) << BmHvPump1Ok)) && b.value[BmHvPump1Ok] == 1);
+        CHECK((b.valid & (UINT64_C(1) << BmHvPump2Ok)) && b.value[BmHvPump2Ok] == 1);
+        CHECK((b.valid & (UINT64_C(1) << BmHvPump1Bus)) && b.value[BmHvPump1Bus] == 782);
+        CHECK((b.valid & (UINT64_C(1) << BmHvPump2Bus)) && b.value[BmHvPump2Bus] == 653);
+        CHECK((b.valid & (UINT64_C(1) << BmHvBusMv)) && b.value[BmHvBusMv] == 15837);
+        CHECK((b.valid & (UINT64_C(1) << BmHvBatteryMv)) && b.value[BmHvBatteryMv] == 3921);
+
+        /* A non-high-power real type still skips that read group. */
+        board[0x07] = 2; usb[0] = 1; usb[6] = 2; usb[7] = 2;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_refresh(&b, 1);
+        run_cycle(&b);
+        CHECK(!(b.valid & (UINT64_C(1) << BmHvPump1Bus)));
+        CHECK(!(b.valid & (UINT64_C(1) << BmHvBusMv)));
+        board_answers = 0;
+    }
+
     printf("PASS battery manager: %u checks\n", checks);
     return 0;
 }

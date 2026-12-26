@@ -217,7 +217,9 @@ static void skip_to_wanted(ShengBattmgr *b)
     if (b->cursor == BmBaseFields) {
         const uint64_t mask = (UINT64_C(1) << BmUsbOnline) | (UINT64_C(1) << BmRealType);
         b->valid &= (UINT64_C(1) << BmBaseFields) - 1;
-        if ((b->valid & mask) != mask || b->value[BmUsbOnline] != 1 || b->value[BmRealType] != 0x84)
+        const int real = ((b->valid >> BmRealType) & 1u) ? b->value[BmRealType] : 0;
+        const int highPower = real == 0x84 || (real >= 6 && real <= 8);
+        if ((b->valid & mask) != mask || b->value[BmUsbOnline] != 1 || !highPower)
             b->cursor = BmFields;
     }
 }

@@ -72,7 +72,8 @@ enum {
      * which stock AP-side path to run. They never drive policy. */
     BmAdapterSvid, BmPdo2, BmAdapterId, BmApdoMax, BmPpsPtf, BmGaugeFast,
     BmVdmVersion, BmVdmVoltage, BmVdmTemperature,
-    /* Board GETs for an online HVDCP 3 Class B source only. No PD negotiation. */
+    /* Read-only board GETs for an online high-power source: PD/DRP/PPS/MiPPS
+     * (real types 6..8) or HVDCP 3 Class B (0x84). No PD negotiation. */
     BmBaseFields, BmHvMatch = BmBaseFields, BmHvFast, BmHvQuick, BmHvPump1Ok, BmHvPump2Ok,
     BmHvPump1Bus, BmHvPump2Bus, BmHvBusMv, BmHvBatteryMv, BmFields
 };

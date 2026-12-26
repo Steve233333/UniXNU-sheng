@@ -17,6 +17,8 @@ REQUIRED_BATTERY_TOKENS = (
     'ShengChargeCell.h',
     'ShengChargeController.h',
     'ShengChargePump.h',
+    'ShengChargeThermal.h',
+    'sheng_ct_step',
     'native_charge_thermal_stats',
     'sheng_adc5_find',
     'sheng_adc5_probe',
@@ -66,14 +68,17 @@ with tempfile.TemporaryDirectory() as tmp:
         '#include "ShengChargeCell.h"\n'
         '#include "ShengChargeController.h"\n'
         '#include "ShengChargePump.h"\n'
+        '#include "ShengChargeThermal.h"\n'
         '#include "ShengBattmgr.h"\n'
         '#include "ThermalPolicy.h"\n'
         'int main() {\n'
         '    ShengChargeCellState cell{}; ShengChargeControllerState ctrl{}; ShengChargePumpState pump{};\n'
         '    ShengChargeCellInput ci{}; ShengChargeCellOutput co{}; ShengChargeControllerInput in{}; ShengChargeControllerOutput out{};\n'
         '    ShengChargePumpInput pi{}; ShengChargePumpOutput po{};\n'
+        '    ShengChargeThermal ct{}; ShengCtInput cti{}; ShengCtOutput cto{};\n'
         '    sheng_charge_cell_step(&cell, &ci, &co); sheng_charge_controller_step(&cell, &ctrl, &ci, &in, &out);\n'
         '    sheng_charge_pump_step(&pump, &pi, &po);\n'
+        '    sheng_ct_init(&ct); sheng_ct_step(&ct, &cti, &cto);\n'
         '    int32_t mc = 0; return sheng_adc5_code_to_temp_mc(8192u, &mc) == 0 && mc == 25600 ? 0 : 1;\n'
         '}\n'
     )
