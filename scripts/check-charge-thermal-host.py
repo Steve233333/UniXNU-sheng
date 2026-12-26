@@ -48,8 +48,8 @@ for forbidden in ('sheng_battery_thermal_bypass_step_v2', 'thermal_level_step_mu
         raise SystemExit(f'FAIL charge-thermal contract: banned second policy owner {forbidden!r} in ShengBattery.cpp')
 
 diag_src = (PACKAGE / 'BootDiagExport.c').read_text()
-if 'native_charge_thermal_stats' not in diag_src or 'charger-cell:' not in diag_src:
-    raise SystemExit('FAIL charge-thermal contract: missing charger-cell export in BootDiagExport.c')
+if 'native_charge_thermal_stats' not in diag_src or 'charger-cell:' not in diag_src or 'charge-pid:' not in diag_src:
+    raise SystemExit('FAIL charge-thermal contract: missing charger-cell/charge-pid export in BootDiagExport.c')
 
 with tempfile.TemporaryDirectory() as tmp:
     exe_c = Path(tmp) / 'charge-thermal-host-c'

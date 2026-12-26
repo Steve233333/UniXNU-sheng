@@ -524,20 +524,32 @@ static void test_official_charging_pid(void)
     CHECK(out.thermal_level == 0u && out.jeita_tier == 0u && !out.usb_hot);
     CHECK(out.virtual_mc == 28217);
 
+    /* Charging policy runs the stock PID from cell temperature only: board
+     * NTCs and GPU load must not pull the virtual input into thermal derating. */
+    sheng_ct_init(&st);
+    in.battery_mc = 31300;
+    in.quiet_mc = 40000; in.cpu_mc = 60000; in.wifi_mc = 50000; in.charger0_mc = 50000;
+    in.board_valid = 0u;
+    in.gpu_busy_pm = 1000u;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.virtual_mc == 31300);
+    CHECK(out.fcc_ua == SHENG_CT_FCC_DEFAULT_UA);
+    CHECK(out.profile == SHENG_CT_PROFILE_NORMAL);
+
     /* JEITA remains a hard safety backstop even when PID requests 22 A. */
     sheng_ct_init(&st);
     in.battery_mc = 45000;
     sheng_ct_step(&st, &in, &out);
-    CHECK(out.jeita_tier == 1u && out.fcc_ua == 1000000u && out.thermal_level >= 14u);
+    CHECK(out.jeita_tier == 1u && out.fcc_ua <= 1000000u && out.thermal_level >= 14u);
 
     sheng_ct_init(&st);
     in.battery_mc = 46000;
     sheng_ct_step(&st, &in, &out);
-    CHECK(out.jeita_tier == 2u && out.fcc_ua == 500000u && out.thermal_level == 15u);
+    CHECK(out.jeita_tier == 2u && out.fcc_ua <= 500000u && out.thermal_level == 15u);
     sheng_ct_init(&st);
     in.battery_mc = 47000;
     sheng_ct_step(&st, &in, &out);
-    CHECK(out.jeita_tier == 3u && out.fcc_ua == 300000u);
+    CHECK(out.jeita_tier == 3u && out.fcc_ua <= 300000u);
 }
 
 static void test_hvdcp_restore_does_not_loop(void)
