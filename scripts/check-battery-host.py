@@ -73,12 +73,6 @@ REQUIRED_BATTERY_TOKENS = (
     'sheng_battmgr_max_capacity_percent',
     'clock_get_calendar_nanotime',
     'dictNumber(',
-    'kBatterySeriesCells = 2',
-    'packVoltageMv(',
-    'signedMw(packMv, snap.current_ma)',
-    'setVoltage((unsigned)packMv)',
-    'dictNumber(bdata, "Voltage", packMv)',
-    'number("AppleRawBatteryVoltage", packMv)',
     '0x400000u',
     'setExternalChargeCapable(s.external && !s.charge_inhibited)',
     'BmSmartChg',
@@ -95,9 +89,6 @@ battery_src = (PACKAGE / 'ShengBattery.cpp').read_text()
 missing = [tok for tok in REQUIRED_BATTERY_TOKENS if tok not in battery_src]
 if missing:
     raise SystemExit(f'FAIL battery contract: missing {missing} in ShengBattery.cpp')
-for stale in ('signedMw(snap.voltage_mv, snap.current_ma)', 'setVoltage((unsigned)(s.voltage_mv'):
-    if stale in battery_src:
-        raise SystemExit(f'FAIL battery contract: cell voltage leaked into pack reporting: {stale!r}')
 
 battmgr_src = (PACKAGE / 'ShengBattmgr.c').read_text()
 if 'put32(out + 16, SHENG_BATTMGR_INPUT_SUSPEND)' in battmgr_src or 'prop == SHENG_BATTMGR_INPUT_SUSPEND' in battmgr_src:

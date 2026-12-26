@@ -947,13 +947,6 @@ class ShengBattery : public IOPMPowerSource {
         OSNumber *n = OSNumber::withNumber((unsigned long long)value, bits);
         if (n) {dict->setObject(key, n); n->release();}
     }
-    /* sheng's stock DTBO declares a two-cell series pack: per-cell FV 4.53 V,
-     * whole-pack design voltage 9.0 V.  The battery manager reports cell
-     * voltage; Apple power-source consumers expect the pack voltage. */
-    static constexpr int kBatterySeriesCells = 2;
-    static int packVoltageMv(const ShengBatterySnapshot &s) {
-        return s.voltage_mv > 0 ? s.voltage_mv * kBatterySeriesCells : 0;
-    }
     void recordFlow() {
         const auto valid = [this](unsigned field) {return ((bm.valid >> field) & 1u) != 0;};
         const bool online = valid(BmUsbOnline) && bm.value[BmUsbOnline] == 1;
@@ -962,8 +955,7 @@ class ShengBattery : public IOPMPowerSource {
         const int mw = usb ? ShengChargeFlow::inputMw(bm.value[BmUsbVoltage] / 1000, bm.value[BmUsbCurrent] / 1000) : -1;
         ShengBatterySnapshot snap;
         sheng_battmgr_snapshot(&bm, &snap);
-        const int packMv = packVoltageMv(snap);
-        const int batteryMw = packMv > 0 ? ShengChargeFlow::signedMw(packMv, snap.current_ma) : -1;
+        const int batteryMw = snap.voltage_mv > 0 ? ShengChargeFlow::signedMw(snap.voltage_mv, snap.current_ma) : -1;
         int pumpMw = -1;
         /* The HVDCP board fields are refreshed every battery cycle. Prefer
          * them over the one-shot authentication diagnostic snapshot, which can
@@ -1081,8 +1073,7 @@ class ShengBattery : public IOPMPowerSource {
         if (maxCapPct > 0) dictNumber(bdata, "MaximumCapacityPercent", maxCapPct);
         dictNumber(bdata, "PermanentFailureStatus", 0);
         dictNumber(bdata, "StateOfCharge", s.percent);
-        const int packMv = packVoltageMv(s);
-        if (packMv > 0) dictNumber(bdata, "Voltage", packMv);
+        if (s.voltage_mv > 0) dictNumber(bdata, "Voltage", s.voltage_mv);
         dictNumber(bdata, "AverageCurrent", s.current_ma);
         dictNumber(bdata, "FullyCharged", s.fully_charged ? 1 : 0);
         dictNumber(bdata, "Flags", s.charging ? 0 : 0x0080);
@@ -1209,8 +1200,7 @@ class ShengBattery : public IOPMPowerSource {
         setAtCriticalLevel(s.critical);
         setCurrentCapacity((unsigned)s.percent);
         setMaxCapacity(100);
-        const int packMv = packVoltageMv(s);
-        setVoltage((unsigned)packMv);
+        setVoltage((unsigned)(s.voltage_mv > 0 ? s.voltage_mv : 0));
         setAmperage(s.current_ma);
         if (s.cycles > 0 || (s.cycles == 0 && ((bm.valid >> BmCycles) & 1u)))
             setCycleCount((unsigned)s.cycles);
@@ -1234,9 +1224,9 @@ class ShengBattery : public IOPMPowerSource {
         number("HealthConfidence", s.health_good ? kIOPMGoodValue : kIOPMPoorValue);
         number("PermanentFailureStatus", 0);
         number("InstantAmperage", s.current_ma);
-        if (packMv > 0) {
-            if (bootVoltageMv <= 0) bootVoltageMv = packMv;
-            number("AppleRawBatteryVoltage", packMv);
+        if (s.voltage_mv > 0) {
+            if (bootVoltageMv <= 0) bootVoltageMv = s.voltage_mv;
+            number("AppleRawBatteryVoltage", s.voltage_mv);
             number("BootVoltage", bootVoltageMv);
         }
         number("AvgTimeToEmpty", tte);
@@ -1300,7 +1290,7 @@ class ShengBattery : public IOPMPowerSource {
                 adapter->release();
             }
         }
-        native_battery_stats[1] = s.percent; native_battery_stats[2] = packMv; native_battery_stats[3] = s.current_ma;
+        native_battery_stats[1] = s.percent; native_battery_stats[2] = s.voltage_mv; native_battery_stats[3] = s.current_ma;
         native_battery_stats[4] = s.temperature;
         native_battery_stats[5] = s.present | s.external << 1 | s.charging << 2 | s.fully_charged << 3 | bm.enabled << 4;
         native_battery_stats[10] = (bm.valid >> BmUsbType) & 1u ? bm.value[BmUsbType] : -1;
