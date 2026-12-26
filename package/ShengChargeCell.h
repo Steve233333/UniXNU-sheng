@@ -206,9 +206,10 @@ static inline uint32_t sheng_charge_cell_apply_taper(uint32_t fcc_ua,
     if (voltage_valid && mv > 0 && fv_mv > 0u) {
         uint32_t volt_cap = 0u;
         if ((int32_t)fv_mv <= mv) volt_cap = SHENG_CC_FCC_MIN_UA;
-        else if (mv >= (int32_t)fv_mv - 40) volt_cap = 1000000u;
-        else if (mv >= (int32_t)fv_mv - 80) volt_cap = 3000000u;
-        else if (mv >= (int32_t)fv_mv - 120) volt_cap = 6000000u;
+        else if (mv >= (int32_t)fv_mv - 20) volt_cap = 1000000u;
+        else if (mv >= (int32_t)fv_mv - 40) volt_cap = 3000000u;
+        else if (mv >= (int32_t)fv_mv - 60) volt_cap = 6000000u;
+        else if (mv >= (int32_t)fv_mv - 80) volt_cap = 10000000u;
         if (volt_cap && volt_cap < cap) {
             cap = volt_cap;
             if (reason) *reason |= SHENG_CC_REASON_VOLT_TAPER;
@@ -366,7 +367,9 @@ static inline void sheng_charge_cell_step(ShengChargeCellState *st,
     } else {
         fcc_ua = sheng_charge_cell_apply_taper(
             fcc_ua, in->soc_pct, soc_valid, in->battery_mv, volt_valid, fv_mv, &reason);
-        if (reason & (SHENG_CC_REASON_SOC_TAPER | SHENG_CC_REASON_VOLT_TAPER))
+        if (reason & SHENG_CC_REASON_SOC_TAPER)
+            out->allow_pump = 0u;
+        if ((reason & SHENG_CC_REASON_VOLT_TAPER) && fcc_ua <= 1000000u)
             out->allow_pump = 0u;
     }
 

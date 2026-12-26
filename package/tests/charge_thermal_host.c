@@ -195,15 +195,25 @@ static void test_soc_voltage_full_and_cycles(void)
 
     sheng_charge_cell_init(&st);
     in = normal_cell();
+    in.battery_mv = 4361;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.fcc_ua == 22000000u && out.allow_pump);
+
     in.battery_mv = 4400;
     sheng_charge_cell_step(&st, &in, &out);
-    CHECK(out.fcc_ua == 3000000u);
+    CHECK(out.fcc_ua == 10000000u && out.allow_pump);
+    in.battery_mv = 4420;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.fcc_ua == 6000000u && out.allow_pump);
     in.battery_mv = 4440;
     sheng_charge_cell_step(&st, &in, &out);
-    CHECK(out.fcc_ua == 1000000u);
+    CHECK(out.fcc_ua == 3000000u && out.allow_pump);
+    in.battery_mv = 4460;
+    sheng_charge_cell_step(&st, &in, &out);
+    CHECK(out.fcc_ua == 1000000u && !out.allow_pump);
     in.battery_mv = 4480;
     sheng_charge_cell_step(&st, &in, &out);
-    CHECK(out.fcc_ua == 300000u);
+    CHECK(out.fcc_ua == 300000u && !out.allow_pump);
 
     sheng_charge_cell_init(&st);
     in = normal_cell();

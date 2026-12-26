@@ -25,6 +25,8 @@ REQUIRED_BATTERY_TOKENS = (
     'sheng_adc5_read_board_therms',
     'sheng_charge_controller_step',
     'sheng_charge_pump_step',
+    'appliedThermalFccUa',
+    'lastThermalFccCommitMs',
     'SHENG_CHARGE_FACT_FRESH',
     'SHENG_CHARGE_FACT_PUMP_UNVERIFIED',
     'SHENG_CHARGE_CONTROL_WRITE',

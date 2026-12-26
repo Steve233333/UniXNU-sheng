@@ -256,6 +256,9 @@ class ShengBattery : public IOPMPowerSource {
     uint8_t lastCtProfile = 0xffu, lastCtLevel = 0xffu, lastCtJeita = 0xffu;
     uint8_t lastCtUsbHot = 0xffu, lastCtFallback = 0xffu;
     uint32_t lastCtFccMa = 0xffffffffu;
+    uint32_t appliedThermalFccUa = SHENG_CT_FCC_DEFAULT_UA;
+    uint64_t lastThermalFccCommitMs = 0;
+    bool thermalFccValid = false;
     ShengChargeAuth auth;
     bool chargeAuthEnabled = true;
     bool cableKnown = false, usbDisconnected = false;
@@ -705,6 +708,9 @@ class ShengBattery : public IOPMPowerSource {
         lastChargeThermalOut.virtual_mc = SHENG_CT_TEMP_NONE;
         lastChargeThermalOut.fcc_ua = SHENG_CT_FCC_DEFAULT_UA;
         lastChargeThermalMs = 0;
+        appliedThermalFccUa = SHENG_CT_FCC_DEFAULT_UA;
+        lastThermalFccCommitMs = 0;
+        thermalFccValid = false;
     }
 
     void stepChargeControl(bool externalConnected, bool stepThermalPid) {
@@ -813,10 +819,30 @@ class ShengBattery : public IOPMPowerSource {
                       (unsigned)ctOut.thermal_level, (unsigned)ctFccMa,
                       (unsigned)ctOut.jeita_tier, (unsigned)ctOut.sensor_fallback);
             }
+            /* A 2-second PID loop can otherwise issue a 200 mA FCC write on
+             * every tick while it hunts around the target.  Commit normal
+             * changes only after a 500 mA deadband and a 10 s hold-off; JEITA
+             * and USB over-temperature are immediate.  SoC/voltage safety
+             * still act directly through ShengChargeCell's final min(). */
+            const uint32_t pidFcc = ctOut.fcc_ua;
+            const uint32_t fccDiff = pidFcc >= appliedThermalFccUa
+                                         ? pidFcc - appliedThermalFccUa
+                                         : appliedThermalFccUa - pidFcc;
+            const bool thermalSafety = ctOut.jeita_tier != 0u || ctOut.usb_hot != 0u;
+            const bool commitDue =
+                lastThermalFccCommitMs == 0u ||
+                (now >= lastThermalFccCommitMs &&
+                 now - lastThermalFccCommitMs >= 10000u);
+            if (!thermalFccValid || thermalSafety ||
+                (fccDiff >= 500000u && commitDue)) {
+                appliedThermalFccUa = pidFcc;
+                lastThermalFccCommitMs = now;
+                thermalFccValid = true;
+            }
         }
 
         ShengChargeControllerInput in = {};
-        in.thermal_fcc_ua = ctOut.fcc_ua;
+        in.thermal_fcc_ua = appliedThermalFccUa;
         /* The official MONITOR-BAT level is derived for the synthetic skin
          * sensor and caps ADSP at 5 A by only 33 C cell temperature.  The
          * charging path uses the SIC/JEITA FCC curve and the independent
@@ -1127,7 +1153,9 @@ class ShengBattery : public IOPMPowerSource {
         };
         static_assert(sizeof(hvFields) / sizeof(hvFields[0]) == 11, "HVDCP diagnostic layout");
         native_hvdcp_stats[0] = 0;
-        if (native_charger_stats[0] == 1 && native_charger_stats[3] == 0x84) {
+        if (native_charger_stats[0] == 1 &&
+            (native_charger_stats[3] == 0x84 ||
+             (native_charger_stats[3] >= 6 && native_charger_stats[3] <= 8))) {
             for (unsigned i = 0; i < 11; ++i)
                 native_hvdcp_stats[1+i] = ((bm.valid >> hvFields[i]) & 1u) ? bm.value[hvFields[i]] : -1;
             native_hvdcp_stats[12] = (int32_t)bm.limit_sets;
