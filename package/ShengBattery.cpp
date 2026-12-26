@@ -643,7 +643,8 @@ class ShengBattery : public IOPMPowerSource {
             ((uint32_t)lastChargeThermalOut.sensor_fallback << 8) |
             ((uint32_t)lastChargeThermalOut.jeita_tier << 16) |
             ((uint32_t)lastChargeThermalOut.usb_hot << 24) |
-            ((uint32_t)lastChargeThermalOut.write_due << 25));
+            ((uint32_t)lastChargeThermalOut.write_due << 25) |
+            (((uint32_t)lastChargeThermalOut.thermal_level & 0xfu) << 26));
     }
 
     void updateChargeThermalTimer(bool externalConnected) {
@@ -816,7 +817,12 @@ class ShengBattery : public IOPMPowerSource {
 
         ShengChargeControllerInput in = {};
         in.thermal_fcc_ua = ctOut.fcc_ua;
-        in.thermal_level = ctOut.thermal_level;
+        /* The official MONITOR-BAT level is derived for the synthetic skin
+         * sensor and caps ADSP at 5 A by only 33 C cell temperature.  The
+         * charging path uses the SIC/JEITA FCC curve and the independent
+         * ShengChargeCell NTC guards instead; keep BATT_CHG_CTRL_LIM at its
+         * unthrottled value unless a real safety guard raises it. */
+        in.thermal_level = 0u;
         in.thermal_policy_present = 1u;
         const bool onlineValid = ((bm.valid >> BmUsbOnline) & 1u) != 0u;
         const bool online = onlineValid && bm.value[BmUsbOnline] != 0;

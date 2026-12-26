@@ -435,7 +435,7 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
     static const char f_ct[] BDE_DC =
       "charger-cell: fl=%x bat=%d usb=%d quiet=%d chg0=%d cap=%d/%d fcc=%d/%d lvl=%x reason=%x pump=%x ctrl=%x icl=%d sets=%d/%d res=%d/%d fault=%d ticks=%d\n";
     static const char f_pid[] BDE_DC =
-      "charge-pid: v=%d cpu=%d wifi=%d profile=%u fallback=%u jeita=%u usb_hot=%u write=%u\n";
+      "charge-pid: v=%d cpu=%d wifi=%d profile=%u fallback=%u jeita=%u usb_hot=%u write=%u pid_lvl=%u\n";
     const volatile int32_t *t = native_charge_thermal_stats;
     int n = snprintf(text + at, sizeof text - at, f_ct,
                      t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[8], t[9], t[7],
@@ -444,7 +444,8 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
     const uint32_t cf = (uint32_t)t[23];
     n = snprintf(text + at, sizeof text - at, f_pid,
                  t[20], t[21], t[22], cf & 0xffu, (cf >> 8) & 1u,
-                 (cf >> 16) & 0xffu, (cf >> 24) & 1u, (cf >> 25) & 1u);
+                 (cf >> 16) & 0xffu, (cf >> 24) & 1u, (cf >> 25) & 1u,
+                 (cf >> 26) & 0xfu);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_usb_stats) {
