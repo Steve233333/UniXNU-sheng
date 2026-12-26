@@ -32,6 +32,16 @@ for value in ('"disp-standby=3"', '"native-ufs-ah8=10"', '"virtual-keyboard=1"')
     if value not in bootargs:
         errors.append(f"board.toml: missing {value} in the macOS kernel arguments")
 
+bt = (PACKAGE / "BluetoothProbe.cpp").read_text()
+for marker in (
+    "int resume = 0;",
+    "resume = clockVote(nullptr, true);",
+    "if (resume) {",
+    "powerResult(false, resume);",
+):
+    if marker not in bt:
+        errors.append(f"BluetoothProbe.cpp: missing failed-resume transport recovery {marker!r}")
+
 if errors:
     print("\n".join(f"FAIL: {e}" for e in errors), file=sys.stderr)
     raise SystemExit(1)

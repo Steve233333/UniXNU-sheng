@@ -472,9 +472,27 @@ void sleepResumeOnWorker() {
     if (!bt.powered) {bt.sleep_gated_by_us = false; return;}
     if (bt.sleep_gated_by_us) {
         bt.sleep_gated_by_us = false;
-        if (bt.gated) (void)clockVote(nullptr, true);
-        else if (bt.geni.state == QBT_GENI_STOPPED) (void)qbt_geni_resume(&bt.geni);
-        irqMask(nullptr, false);
+        int resume = 0;
+        if (bt.gated) resume = clockVote(nullptr, true);
+        else if (bt.geni.state == QBT_GENI_STOPPED) resume = qbt_geni_resume(&bt.geni);
+        if (!resume && bt.geni.state == QBT_GENI_FAILED) resume = bt.geni.error ? bt.geni.error : -EIO;
+        if (resume) {
+            /* A long system sleep can leave the WCN UART/controller outside
+             * the state its IBS clock-stop expects.  Do not leave a "powered"
+             * but dead transport cached: power it down and surface the error
+             * to the native HCI transport so bluetoothd re-opens and brings
+             * the controller up from reset. */
+            bt.service = false;
+            (void)powerOff();
+            powerResult(false, resume);
+        } else {
+            irqMask(nullptr, false);
+        }
+    } else if (bt.geni.state == QBT_GENI_FAILED) {
+        int error = bt.geni.error ? bt.geni.error : -EIO;
+        bt.service = false;
+        (void)powerOff();
+        powerResult(false, error);
     }
 }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
