@@ -73,6 +73,7 @@ struct Bluetooth {
     uint8_t address[6];
     bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
     bool sleep_quiesced,sleep_powered_off;
+    int sleep_power_error;
     uint8_t loop_rx[16];unsigned loop_length;
 } bt;
 constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
@@ -467,6 +468,7 @@ void sleepQuiesceOnWorker() {
             if (!bt.gated) (void)clockVote(nullptr, false);
             bt.sleep_powered_off = true;
             const int off = powerOff(true);
+            bt.sleep_power_error = off;
             powerResult(false, off);
         } else {
             bt.sleep_powered_off = false;
@@ -480,9 +482,13 @@ void sleepResumeOnWorker() {
     bt.sleep_quiesced = false;
     if (bt.sleep_powered_off) {
         bt.sleep_powered_off = false;
-        int error = powerOn();
-        if (error) (void)powerOff();
-        powerResult(true, error);
+        /* Leave the controller off and /dev/cu.BLTH failed after wake.  bluetoothd's
+         * blocked reader sees EIO, exits, and launchd reopens the tty; bt_tty_open()
+         * then requests powerOn(), so the fresh daemon performs HCI initialization
+         * against a freshly loaded controller.  Powering on here would race that
+         * reader and restore boot=0 before it could observe the error. */
+        powerResult(false, bt.sleep_power_error);
+        bt.sleep_power_error = 0;
         return;
     }
     if (!bt.powered) return;
@@ -655,5 +661,5 @@ extern "C" void sheng_bluetooth_probe(void) {
     thread_t thread=nullptr;
     if(kernel_thread_start(worker,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
     else native_bluetooth_stats[0]=3;
-    if(bt.log>=2 && kernel_thread_start(processWatch,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
+    if(kernel_thread_start(processWatch,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
 }

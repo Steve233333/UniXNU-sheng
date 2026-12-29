@@ -38,15 +38,19 @@ for marker in (
     "if (!bt.gated) (void)clockVote(nullptr, false);",
     "bt.sleep_powered_off = true;",
     "const int off = powerOff(true);",
+    "bt.sleep_power_error = off;",
     "powerResult(false, off);",
     "if (bt.sleep_powered_off) {",
-    "int error = powerOn();",
-    "powerResult(true, error);",
+    "powerResult(false, bt.sleep_power_error);",
 ):
     if marker not in bt:
         errors.append(f"BluetoothProbe.cpp: missing sleep power-cycle contract {marker!r}")
 if "sleep_gated_by_us" in bt:
     errors.append("BluetoothProbe.cpp: old clock-gated sleep resume path still present")
+resume_start = bt.index("void sleepResumeOnWorker()")
+resume_end = bt.index("void worker(", resume_start)
+if "powerOn();" in bt[resume_start:resume_end]:
+    errors.append("BluetoothProbe.cpp: sleep resume powers on before bluetoothd can observe EIO")
 
 if errors:
     print("\n".join(f"FAIL: {e}" for e in errors), file=sys.stderr)

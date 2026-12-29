@@ -2333,3 +2333,24 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
   IOFreeAligned(chunk, DiagChunk);
   return rc;
 }
+
+extern volatile uint64_t native_bluetooth_stats[32] __attribute__((weak_import));
+extern volatile uint32_t native_bluetooth_processes[4] __attribute__((weak_import));
+extern volatile uint32_t qbt_transport_activity[4] __attribute__((weak_import));
+static int unixnu_bt_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_bluetooth_stats || !&native_bluetooth_processes || !&qbt_transport_activity) return ENOTSUP;
+  const volatile uint64_t *s = native_bluetooth_stats;
+  const volatile uint32_t *p = native_bluetooth_processes;
+  const volatile uint32_t *t = qbt_transport_activity;
+  char text[320];
+  const int length = snprintf(text, sizeof text,
+      "state=%llu err=%lld phase=%llu flags=%llx tx=%llu rx=%llu "
+      "bluetoothd=%u/%u BlueTool=%u/%u transport=%u/%u/%u/%u\n",
+      (unsigned long long)s[0], (long long)s[1], (unsigned long long)s[14], (unsigned long long)s[20],
+      (unsigned long long)s[3], (unsigned long long)s[4], p[0], p[1], p[2], p[3], t[0], t[1], t[2], t[3]);
+  return length > 0 && length < (int)sizeof text ? SYSCTL_OUT(req, text, (size_t)length) : EIO;
+}
+static const char d_bt_diag[] BDE_DC = "Bluetooth controller state, daemon starts and tty transport activity";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_bt_diag, "A", d_bt_diag);
