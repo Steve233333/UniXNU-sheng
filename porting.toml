@@ -1381,7 +1381,7 @@ kind = "device"
 reference = "package/BluetoothProbe.cpp"
 revision = "8218c84db5e56e4f2838770e72a6fb75649af3ad"
 command = "fastboot boot boot-8gb-4k-merged-native-backlight.img; let the tablet enter Software Sleep and wake; log show --last 30m"
-result = "The 2026-12-29 merged image booted with BlueTool boot/init result 0 and bluetoothd PoweredOn, then failed after the first sleep: the deferred-power design left the controller off after bluetoothd observed EIO, IOUserBluetoothSerialDriver was not relaunched, and the newly spawned bluetoothd's BlueTool boot returned 35 (EAGAIN), leaving Address=NULL State=Off. Restored the pre-merge r3 behavior that powers the controller on directly in sleepResumeOnWorker and verifies error before publishing powerResult; the rebuilt 2026-12-30 image awaits the sleep/wake retest."
+result = "Two device revisions on 2026-12-29/30 booted with BlueTool boot/init result 0 and bluetoothd PoweredOn, then failed on the first system sleep: hard power-off made the old daemon see BM3UART EIO and restart, while the replacement bluetoothd entered BlueTool boot during DarkWake. The worker was parked on sleep_requested and ignored its qbt_power_on request until full wake, so BlueTool timed out after 30 s with result 35 (EAGAIN) and never retried. Commit c827b906 keeps sleep quiesce but services explicit power requests while sleeping, retries power-on briefly, and resumes the normal UART pump for the fresh daemon without waiting for kIOMessageSystemHasPoweredOn. The rebuilt bt-darkwake-fix image awaits the first-sleep retest."
 
 
 
