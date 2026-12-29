@@ -528,14 +528,28 @@ void worker(void *,wait_result_t) {
             gBtSleepNotifier = registerPrioritySleepWakeInterest(btSleepWake, nullptr, nullptr);
         }
 #endif
-        if (__atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE)) {
-            sleepQuiesceOnWorker();
-            waitUntil(nullptr, UINT64_MAX);
-            continue;
-        }
-        if (bt.sleep_quiesced) sleepResumeOnWorker();
+        const bool sleeping = __atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE) != 0u;
+        if (sleeping) sleepQuiesceOnWorker();
+        if (!sleeping && bt.sleep_quiesced) sleepResumeOnWorker();
         uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
-        if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);}
+        if(command) {
+            if(command==1u) {
+                /* bluetoothd is restarted after the sleep-time power cycle. During a
+                 * DarkWake its new instance opens the tty and BlueTool requests power
+                 * before kIOMessageSystemHasPoweredOn; service that request here
+                 * instead of parking the worker until full wake. */
+                for(unsigned attempt=0;attempt<3u;++attempt) {
+                    e=powerOn();
+                    if(!e)break;
+                    if(attempt<2u)IOSleep(100);
+                }
+                if(e)(void)powerOff(true);
+                else bt.sleep_powered_off=false;
+            } else {
+                e=powerOff();
+            }
+            powerResult(command==1u,e);
+        }
         if(bt.powered) {
             pump(nullptr);bool active=qbt_transport_active();
             if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}

@@ -51,6 +51,20 @@ resume_start = bt.index("void sleepResumeOnWorker()")
 resume_end = bt.index("void worker(", resume_start)
 if "powerOn();" not in bt[resume_start:resume_end]:
     errors.append("BluetoothProbe.cpp: sleep resume does not restore controller power")
+worker_start = bt.index("void worker(")
+worker_end = bt.index("extern \"C\" void sheng_bt_sleep_quiesce", worker_start)
+worker = bt[worker_start:worker_end]
+for marker in (
+    "const bool sleeping = __atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE) != 0u;",
+    "if (sleeping) sleepQuiesceOnWorker();",
+    "if (!sleeping && bt.sleep_quiesced) sleepResumeOnWorker();",
+    "uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);",
+    "for(unsigned attempt=0;attempt<3u;++attempt)",
+):
+    if marker not in worker:
+        errors.append(f"BluetoothProbe.cpp: missing sleep/DarkWake power request path {marker!r}")
+if "waitUntil(nullptr, UINT64_MAX);\n            continue;" in worker:
+    errors.append("BluetoothProbe.cpp: sleep worker still parks before servicing re-open power requests")
 
 if errors:
     print("\n".join(f"FAIL: {e}" for e in errors), file=sys.stderr)
