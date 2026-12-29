@@ -1244,6 +1244,7 @@ extern "C" void sheng_keyboard_blank_changed(void) {
 extern "C" void sheng_kb_backlight_apply(uint32_t level) {
     if (!gKb) return;
     if (level > WN8030_BACKLIGHT_MAX) level = WN8030_BACKLIGHT_MAX;
+    if (&sheng_kb_backlight_level) __atomic_store_n(&sheng_kb_backlight_level, level, __ATOMIC_RELEASE);
     __atomic_store_n(&gKb->backlightWanted, level, __ATOMIC_RELEASE);
     __atomic_fetch_add(&gKb->backlightRequests, 1u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gWake);
