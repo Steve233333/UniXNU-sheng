@@ -15,9 +15,19 @@ def run(*args):
     subprocess.run(list(map(str, args)), check=True)
 
 
+extra_sources = []
+bootstrap = os.environ.get('SHENG_AKS_BOOTSTRAP_PASSCODE')
+if bootstrap:
+    escaped = bootstrap.replace('\\', '\\\\').replace('"', '\\"')
+    extra_sources += [
+        '-DSHENG_AKS_BOOTSTRAP_PASSCODE="' + escaped + '"',
+        root / 'package/TouchIdKeybagBootstrap.c',
+    ]
+
 run(
     'xcrun', 'clang', '-O2', '-fobjc-arc', '-Wall', '-Wextra', '-Werror',
     '-arch', 'arm64', '-mmacosx-version-min=13.0',
+    *extra_sources,
     '-I' + str(root / 'package'),
     '-I' + str(root / 'scripts'),
     '-I' + str(source),
