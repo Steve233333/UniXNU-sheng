@@ -1,0 +1,25 @@
+From ff185ac67ceeb09f8f3f16ee96b6bd09d04f2ccb Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Fri, 25 Dec 2026 14:50:22 +0800
+Subject: [PATCH] fix(platform): let IODTNVRAM own /options
+
+---
+ ArmDTPlatform.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ArmDTPlatform.cpp b/ArmDTPlatform.cpp
+index c4fbe54..1a85c64 100644
+--- a/ArmDTPlatform.cpp
++++ b/ArmDTPlatform.cpp
+@@ -158,7 +158,7 @@ const char *ArmDTPlatform::deleteList (void)
+ 
+ const char *ArmDTPlatform::excludeList (void)
+ {
+-  return "()";
++  return "('options')";
+ }
+ 
+ bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)
+-- 
+2.51.0
+

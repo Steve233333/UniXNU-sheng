@@ -253,6 +253,16 @@ RELEASE_ARGS=(release -D "$DEVICE" --os "$OS_ARG" --gpu-backend "$GPU_BACKEND")
 [ "$INIT_DATA" = 1 ] && RELEASE_ARGS+=(--init-data)
 [ ${#EXTRA_ARGS[@]} -gt 0 ] && RELEASE_ARGS+=("${EXTRA_ARGS[@]}")
 
+# UniXNU 45d pins ArmDTPlatform 8491e98, whose empty excludeList lets the
+# platform copy own /options and prevents IODTNVRAM from handling powerd's
+# battery-health writes. Apply the local ff185ac fix when the pinned core does
+# not already contain it. git apply --check keeps this idempotent.
+ARMDT_NVRAM_PATCH="$DEVICE/patches/armdt-platform/0001-let-iodtnvram-own-options.patch"
+if [ -d "$ROOT/drivers/ArmDTPlatform" ] &&
+   git -C "$ROOT/drivers/ArmDTPlatform" apply --check "$ARMDT_NVRAM_PATCH" >/dev/null 2>&1; then
+  git -C "$ROOT/drivers/ArmDTPlatform" apply "$ARMDT_NVRAM_PATCH"
+fi
+
 if [ "$DRY_RUN" = 1 ]; then
   echo "device:        $DEVICE"
   echo "unixnu:        $ROOT"

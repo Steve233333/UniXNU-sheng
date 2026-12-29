@@ -1077,6 +1077,13 @@ revision = "03752e64881af734a1b95e0be012194d6e590186"
 command = "python3 scripts/check-keyboard-cover-host.py && python3 scripts/check-keyboard-service-host.py"
 result = "The display archive builder applies its new video flag only to ShengDpu9Backend. The keyboard cover and service host tests passed 8189 and 123 checks respectively."
 
+[[area.evidence]]
+kind = "device"
+reference = "package/KeyboardBacklightHidService.cpp"
+revision = "cc70f9a545760ed80e5be5e4dc8418a77b01ef74"
+command = "fastboot boot boot-8gb-4k-merged-native-backlight.img; inspect macOS keyboard backlight controls"
+result = "On 2026-12-29 the merged 8 GiB / 4 KiB image booted to the desktop and macOS recognized the keyboard backlight through the native ShengKeyboardBacklightService. This validates the Built-In IOHIDEventService route after the earlier standalone 0xFF00:0x0F IOHIDDevice design was rejected."
+
 [[area]]
 id = "gpu"
 status = "implemented"
@@ -1368,6 +1375,13 @@ reference = "scripts/build-bluetooth-userspace.py"
 revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "python3 scripts/build-bluetooth-userspace.py --help; QcaBluetooth#10 tools/build-*.py --help"
 result = "Bumped drivers/QcaBluetooth to 2e10ce0cb3282d24ba511dc3ac11b9d108ec2073 (UniXNU/QcaBluetooth#10) and forwarded --pagesize (default UNIXNU_PAGE_SIZE, fallback 16384) to build-userland.py for 16 KiB macOS AirDrop/Bluetooth codesigning. Python AST and --help checks PASS."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/BluetoothProbe.cpp"
+revision = "8218c84db5e56e4f2838770e72a6fb75649af3ad"
+command = "fastboot boot boot-8gb-4k-merged-native-backlight.img; let the tablet enter Software Sleep and wake; log show --last 30m"
+result = "The 2026-12-29 merged image booted with BlueTool boot/init result 0 and bluetoothd PoweredOn, then failed after the first sleep: the deferred-power design left the controller off after bluetoothd observed EIO, IOUserBluetoothSerialDriver was not relaunched, and the newly spawned bluetoothd's BlueTool boot returned 35 (EAGAIN), leaving Address=NULL State=Off. Restored the pre-merge r3 behavior that powers the controller on directly in sleepResumeOnWorker and verifies error before publishing powerResult; the rebuilt 2026-12-30 image awaits the sleep/wake retest."
 
 
 
@@ -2095,6 +2109,18 @@ reference = "package/ShengSleep.cpp"
 revision = "7c485ee60c0c84b1e1d18d5a2df44dba04babfef"
 command = "python3 scripts/check-sheng-sleep-host.py && python3 scripts/check-panel-power-host.py && python3 scripts/check-power-policy-host.py && python3 scripts/check-sheng-dp-host.py"
 result = "Packed 64-bit generation/lid-intent CAS state, WillSleep gSource reset, post-wake bare lid reconciliation, abortable panel power with SHENG_PANEL_ERR_ABORTED (-1000) and half-rail cleanup, and hidden weak fallbacks placed below sleepWake() pass ASan/UBSan host tests (sleep 498 C + 32 integration, panel power 222 C/C++ + 30 abort checks, power policy 8441/44, DP wiring 302 C/C++). Not run on hardware from this branch."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/ShengBattery.cpp"
+revision = "8218c84db5e56e4f2838770e72a6fb75649af3ad"
+command = "ioreg -r -c ShengBattery; sysctl -n kern.unixnu_charger_diag; log show --predicate 'process == \"powerd\" AND eventMessage CONTAINS[c] \"batteryHealth\"'"
+result = "On the 2026-12-29 merged image the gauge and ShengBattery were healthy (DesignCapacity=9800 mAh, AppleRawMaxCapacity=8771 mAh, CycleCount=309, Health=Good), but powerd repeatedly failed to write its battery-health pack to IODeviceTree:/options with kIOReturnIOError 0xe00002ca because the build had copied ArmDTPlatform 8491e98 whose empty excludeList kept /options away from IODTNVRAM. Restored the local ff185ac fix (excludeList returns ('options')) and added patches/armdt-platform/0001-let-iodtnvram-own-options.patch so package.sh reapplies it to the pinned core. The rebuilt 2026-12-30 image awaits the NVRAM/battery-health retest."
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/build-fingerprint-app.py"
+result = "The 2026-12-29 merged image included the native Touch ID daemon but its runtime log said 'Skipped optional fingerprint TAs (missing 2 file(s))', so no fpcsheng.mbn or keymint.mbn reached /private/var/ngpu/firmware/qcom/sm8550/sheng and Settings interrupted enrollment. Extracted fpcsheng.mbn (sha256 05c6e599...2584e5) from stock OS3.0.305 NON-HLOS.bin and keymint.mbn (sha256 088d31b0...0cc45) from the same fastboot archive, both matching firmware/fingerprint/manifest.json, and rebuilt with UNIXNU_REQUIRE_FINGERPRINT_TA=1. The 2026-12-30 fingerprint addon now contains firmware/qcom/sm8550/sheng/fpcsheng.mbn and keymint.mbn; hardware enrollment remains to be retested."
 
 [[area]]
 id = "packaging"
