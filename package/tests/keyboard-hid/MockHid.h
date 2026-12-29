@@ -137,7 +137,7 @@ public:
     virtual IOReturn setReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) {return kIOReturnUnsupported;}
     bool start(IOService *) override {
         const int idx = superStartCallIndex++;
-        return !(failSuperStart || idx == failSuperStartAt);
+        return getWorkLoop() && !(failSuperStart || idx == failSuperStartAt);
     }
     void stop(IOService *) override {}
     std::map<std::string, bool> boolProperties;

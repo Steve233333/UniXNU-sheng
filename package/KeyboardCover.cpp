@@ -314,10 +314,12 @@ OSDefineMetaClassAndStructors(ShengTrackpadCover, IOHIDDevice)
 // lives under the cover and disappears with it. It implements the two feature reports itself and never enqueues input reports.
 class ShengKeyboardBacklightCover : public IOHIDDevice {
     OSDeclareDefaultStructors(ShengKeyboardBacklightCover)
+    IOWorkLoop *workLoop = nullptr;
     volatile uint32_t storedRaw = 0;
     volatile uint8_t enabled = 0;
 
 public:
+    IOWorkLoop *getWorkLoop() const override {return workLoop;}
     OSString *newTransportString() const override {return OSString::withCString("I2C");}
     OSString *newProductString() const override {return OSString::withCString("Keyboard Backlight");}
     OSNumber *newVendorIDNumber() const override {return OSNumber::withNumber(0x15d9ULL, 32);}
@@ -391,6 +393,8 @@ public:
         return kIOReturnUnsupported;
     }
     bool start(IOService *provider) override {
+        workLoop = IOWorkLoop::workLoop();
+        if (!workLoop) return false;
         uint32_t (*get)(void *) = __atomic_load_n(&gBacklightGet, __ATOMIC_ACQUIRE);
         void *context = __atomic_load_n(&gBacklightContext, __ATOMIC_ACQUIRE);
         storedRaw = get ? backlight_raw_from_level(get(context)) : 0u;
@@ -398,8 +402,16 @@ public:
         if (!setProperty("Built-In", true) ||
             !setProperty("PrimaryUsagePage", 0xff00ULL, 32) ||
             !setProperty("PrimaryUsage", 0x0fULL, 32) ||
-            !setProperty("KeyboardUniqueID", 0x5348454e474b4231ULL, 64)) return false;
-        return IOHIDDevice::start(provider);
+            !setProperty("KeyboardUniqueID", 0x5348454e474b4231ULL, 64) ||
+            !IOHIDDevice::start(provider)) {
+            OSSafeReleaseNULL(workLoop);
+            return false;
+        }
+        return true;
+    }
+    void free() override {
+        OSSafeReleaseNULL(workLoop);
+        IOHIDDevice::free();
     }
 };
 OSDefineMetaClassAndStructors(ShengKeyboardBacklightCover, IOHIDDevice)
