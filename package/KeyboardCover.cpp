@@ -14,6 +14,11 @@
 // (Transport = "FIFO", VID = 0, PID = 0, Built-In = true, no HIDDefaultBehavior) that matches AppleTopCaseDriverV2's Mac MTP MT
 // personality, serves the 6 static Apple Multitouch device-property Feature Reports (Family ID 110, 93.50 x 55.50 mm surface), and
 // emits MTCompactV7 (report 0x31) contact frames assembled by wn8030_mt_report.
+//
+// macOS CoreBrightness finds a built-in keyboard backlight as an Apple-vendor HID application (UsagePage 0xFF00, Usage 0x0F) with
+// feature report 1 (32-bit level and level fade time) and report 3 (8-bit enable and enable fade time). ShengKeyboardBacklightCover is
+// a separate child so the real keyboard stays non-built-in and Xiaomi's key layout is untouched. Its reports drive the WN8030 backlight
+// through KeyboardProbe.cpp's existing atomic 0..100 path; the driver's display/lid/idle suppression remains the final authority.
 #include <IOKit/hid/IOHIDDevice.h>
 #include <kern/clock.h>
 #include "Wn8030.h"
@@ -127,6 +132,43 @@ const uint8_t kFeatureD0[] COVER_CONST = {
 const uint8_t kFeatureA1[] COVER_CONST = {0xa1, 0x00, 0x00, 0x04, 0x00, 0x00, 0x02};
 const uint8_t kFeature7F[] COVER_CONST = {0x7f, 0x00, 0x00};
 constexpr uint32_t kLongestTrackpadReport = WN8030_MT_MAX_REPORT;
+
+// macOS native keyboard backlight report descriptor. Report 1 is 9 bytes on the wire (ID, level, level fade time); report 3 is
+// 6 bytes (ID, enable, enable fade time). CoreBrightness matches usages 1..4 in report order and reads logical min/max as the level
+// range. Logical max 512 matches Apple's built-in range, so the system's 16 brightness steps land on 32..512.
+const uint8_t kBacklightDescriptor[] COVER_CONST = {
+    0x06, 0x00, 0xff,              // Usage Page (Vendor-Defined 0xFF00)
+    0x09, 0x0f,                    // Usage (Keyboard Backlight 0x0F)
+    0xa1, 0x01,                    // Collection (Application)
+    0x85, 0x01,                    //   Report ID 1
+    0x09, 0x01,                    //   Usage 1: backlight level
+    0x15, 0x00,                    //   Logical Minimum 0
+    0x26, 0x00, 0x02,              //   Logical Maximum 512
+    0x75, 0x20,                    //   Report Size 32
+    0x95, 0x01,                    //   Report Count 1
+    0xb1, 0x02,                    //   Feature (Data, Variable, Absolute)
+    0x09, 0x02,                    //   Usage 2: level fade time
+    0x15, 0x00,                    //   Logical Minimum 0
+    0x27, 0xff, 0xff, 0xff, 0x00,  //   Logical Maximum 0x00FFFFFF
+    0x75, 0x20,                    //   Report Size 32
+    0x95, 0x01,                    //   Report Count 1
+    0xb1, 0x02,                    //   Feature
+    0x85, 0x03,                    //   Report ID 3
+    0x09, 0x03,                    //   Usage 3: backlight enable
+    0x15, 0x00,                    //   Logical Minimum 0
+    0x25, 0x01,                    //   Logical Maximum 1
+    0x75, 0x08,                    //   Report Size 8
+    0x95, 0x01,                    //   Report Count 1
+    0xb1, 0x02,                    //   Feature
+    0x09, 0x04,                    //   Usage 4: enable fade time
+    0x15, 0x00,                    //   Logical Minimum 0
+    0x27, 0xff, 0xff, 0xff, 0x00,  //   Logical Maximum 0x00FFFFFF
+    0x75, 0x20,                    //   Report Size 32
+    0x95, 0x01,                    //   Report Count 1
+    0xb1, 0x02,                    //   Feature
+    0xc0,                          // End Collection
+};
+constexpr uint32_t kBacklightRawMax = 512u;
 #endif
 
 [[maybe_unused]] constexpr uint8_t kKeyboardId = 0x05, kPowerId = 0x07, kTouchpadId = 0x19, kMaxContacts = 3;
@@ -134,6 +176,33 @@ constexpr uint32_t kLongestReport = 21;
 
 void (*volatile gOutputSink)(void *, uint8_t);
 void *volatile gOutputContext;
+#if NATIVE_COVER_POINTER
+uint32_t (*volatile gBacklightGet)(void *);
+void (*volatile gBacklightApply)(void *, uint32_t);
+void *volatile gBacklightContext;
+
+uint32_t get_le32(const uint8_t *bytes) {
+    return uint32_t(bytes[0]) | (uint32_t(bytes[1]) << 8) | (uint32_t(bytes[2]) << 16) | (uint32_t(bytes[3]) << 24);
+}
+void put_le32(uint8_t *bytes, uint32_t value) {
+    bytes[0] = static_cast<uint8_t>(value);
+    bytes[1] = static_cast<uint8_t>(value >> 8);
+    bytes[2] = static_cast<uint8_t>(value >> 16);
+    bytes[3] = static_cast<uint8_t>(value >> 24);
+}
+uint32_t backlight_raw_from_level(uint32_t level) {
+    if (!level) return 0;
+    if (level >= WN8030_BACKLIGHT_MAX) return kBacklightRawMax;
+    if (level == 1) return 32;
+    return 32u + ((level - 1u) * (kBacklightRawMax - 32u) + 49u) / (WN8030_BACKLIGHT_MAX - 1u);
+}
+uint32_t backlight_level_from_raw(uint32_t raw) {
+    if (!raw) return 0;
+    if (raw <= 32) return 1;
+    if (raw >= kBacklightRawMax) return WN8030_BACKLIGHT_MAX;
+    return 1u + ((raw - 32u) * (WN8030_BACKLIGHT_MAX - 1u) + 240u) / (kBacklightRawMax - 32u);
+}
+#endif
 }  // namespace
 
 // [0] devices started, [1] input reports, [2] failed input reports, [3] output reports, [4] feature reads, [5] last failure
@@ -240,6 +309,100 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(ShengTrackpadCover, IOHIDDevice)
+
+// CoreBrightness talks to the physical keyboard's backlight through this small Apple-vendor HID application. The virtual device
+// lives under the cover and disappears with it. It implements the two feature reports itself and never enqueues input reports.
+class ShengKeyboardBacklightCover : public IOHIDDevice {
+    OSDeclareDefaultStructors(ShengKeyboardBacklightCover)
+    volatile uint32_t storedRaw = 0;
+    volatile uint8_t enabled = 0;
+
+public:
+    OSString *newTransportString() const override {return OSString::withCString("I2C");}
+    OSString *newProductString() const override {return OSString::withCString("Keyboard Backlight");}
+    OSNumber *newVendorIDNumber() const override {return OSNumber::withNumber(0x15d9ULL, 32);}
+    OSNumber *newProductIDNumber() const override {return OSNumber::withNumber(0x00a4ULL, 32);}
+    IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
+        if (!out) return kIOReturnBadArgument;
+        *out = IOBufferMemoryDescriptor::withBytes(kBacklightDescriptor, sizeof kBacklightDescriptor, kIODirectionNone);
+        return *out ? kIOReturnSuccess : kIOReturnNoMemory;
+    }
+    IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
+        if (!report || type != kIOHIDReportTypeFeature) return kIOReturnUnsupported;
+        const uint8_t id = static_cast<uint8_t>(options & 0xff);
+        uint8_t bytes[9] = {id, 0, 0, 0, 0, 0, 0, 0, 0};
+        uint32_t total = 0;
+        uint32_t (*get)(void *) = __atomic_load_n(&gBacklightGet, __ATOMIC_ACQUIRE);
+        void *context = __atomic_load_n(&gBacklightContext, __ATOMIC_ACQUIRE);
+        if (id == 1) {
+            uint32_t raw = storedRaw;
+            if (enabled && get) {
+                raw = backlight_raw_from_level(get(context));
+                storedRaw = raw;
+            }
+            put_le32(bytes + 1, raw);
+            total = 9;
+        } else if (id == 3) {
+            bytes[1] = enabled ? 1 : 0;
+            total = 6;
+        } else {
+            return kIOReturnUnsupported;
+        }
+        if (IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, report)) {
+            if (buffer->getCapacity() < total) return kIOReturnNoSpace;
+            buffer->setLength(total);
+        } else if (report->getLength() < total) {
+            return kIOReturnNoSpace;
+        }
+        native_keyboard_hid_stats[4] = native_keyboard_hid_stats[4] + 1;
+        return report->writeBytes(0, bytes, total) == total ? kIOReturnSuccess : kIOReturnNoSpace;
+    }
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
+        if (!report || type != kIOHIDReportTypeFeature) return kIOReturnUnsupported;
+        uint8_t bytes[9] = {0};
+        const IOByteCount length = report->readBytes(0, bytes, sizeof bytes);
+        const uint8_t id = static_cast<uint8_t>(options & 0xff);
+        const uint8_t *payload = bytes;
+        IOByteCount count = length;
+        if (!id) {
+            if (length < 2 || (bytes[0] != 1 && bytes[0] != 3)) return kIOReturnUnsupported;
+            payload = bytes + 1; count = length - 1;
+        } else if (id == 1 && length >= 9 && bytes[0] == 1) {
+            payload = bytes + 1; count = length - 1;
+        } else if (id == 3 && length >= 6 && bytes[0] == 3) {
+            payload = bytes + 1; count = length - 1;
+        } else if ((id != 1 && id != 3) || (id == 1 && length < 8) || (id == 3 && length < 5)) {
+            return kIOReturnUnsupported;
+        }
+        void (*apply)(void *, uint32_t) = __atomic_load_n(&gBacklightApply, __ATOMIC_ACQUIRE);
+        void *context = __atomic_load_n(&gBacklightContext, __ATOMIC_ACQUIRE);
+        if (id == 1 && count >= 8) {
+            uint32_t raw = get_le32(payload);
+            if (raw > kBacklightRawMax) raw = kBacklightRawMax;
+            storedRaw = raw;
+            if (enabled && apply) apply(context, backlight_level_from_raw(raw));
+            return kIOReturnSuccess;
+        }
+        if (id == 3 && count >= 1) {
+            enabled = payload[0] ? 1 : 0;
+            if (apply) apply(context, enabled ? backlight_level_from_raw(storedRaw) : 0u);
+            return kIOReturnSuccess;
+        }
+        return kIOReturnUnsupported;
+    }
+    bool start(IOService *provider) override {
+        uint32_t (*get)(void *) = __atomic_load_n(&gBacklightGet, __ATOMIC_ACQUIRE);
+        void *context = __atomic_load_n(&gBacklightContext, __ATOMIC_ACQUIRE);
+        storedRaw = get ? backlight_raw_from_level(get(context)) : 0u;
+        enabled = storedRaw ? 1 : 0;
+        if (!setProperty("Built-In", true) ||
+            !setProperty("PrimaryUsagePage", 0xff00ULL, 32) ||
+            !setProperty("PrimaryUsage", 0x0fULL, 32) ||
+            !setProperty("KeyboardUniqueID", 0x5348454e474b4231ULL, 64)) return false;
+        return IOHIDDevice::start(provider);
+    }
+};
+OSDefineMetaClassAndStructors(ShengKeyboardBacklightCover, IOHIDDevice)
 #endif
 
 class ShengKeyboardCover : public IOHIDDevice {
@@ -251,6 +414,7 @@ class ShengKeyboardCover : public IOHIDDevice {
     bool gateAdded = false, stopping = false, reporting = false;
 #if NATIVE_COVER_POINTER
     ShengTrackpadCover *trackpad = nullptr;
+    ShengKeyboardBacklightCover *backlight = nullptr;
     struct wn8030_mt mt = {};
     uint32_t timingAt = 0;
     bool timingSent = false;
@@ -308,6 +472,7 @@ public:
     using IOHIDDevice::setReport;
 #if NATIVE_COVER_POINTER
     ShengTrackpadCover *trackpadDevice() const {return trackpad;}
+    ShengKeyboardBacklightCover *backlightDevice() const {return backlight;}
 #endif
     void submit(const uint8_t *bytes, uint32_t length) {
         if (!gate || !bytes || !length || length > kLongestReport) return;
@@ -400,8 +565,8 @@ public:
         // palm contacts without hardware confidence are lifted in wn8030_touchpad_report / KeyboardProbe.cpp).
         if (!setProperty("HIDDefaultBehavior", true)) return false;
 #if NATIVE_COVER_POINTER
-        // Child-before-parent startup: start ShengTrackpadCover before this->IOHIDDevice::start(provider) registers
-        // ShengKeyboardCover, and terminate + release the child if parent registration fails.
+        // Child-before-parent startup: start both children before this->IOHIDDevice::start(provider) registers
+        // ShengKeyboardCover, and terminate + release them if parent registration fails.
         trackpad = new ShengTrackpadCover;
         IOService *tpService = trackpad;
         bool tpAttached = false, tpStarted = false;
@@ -415,12 +580,29 @@ public:
             OSSafeReleaseNULL(trackpad);
             IOLog("sheng keyboard: cover touchpad did not start, keyboard only\n");
         }
+        backlight = new ShengKeyboardBacklightCover;
+        IOService *blService = backlight;
+        bool blAttached = false, blStarted = false;
+        if (blService && blService->init()) {
+            blAttached = blService->attach(provider);
+            blStarted = blAttached && blService->start(provider);
+        }
+        if (!blStarted) {
+            // CoreBrightness support is independent of typing and pointer input.
+            if (blAttached) blService->detach(provider);
+            OSSafeReleaseNULL(backlight);
+            IOLog("sheng keyboard: cover backlight HID did not start, keyboard stays available\n");
+        }
 #endif
         if (!IOHIDDevice::start(provider)) {
 #if NATIVE_COVER_POINTER
             if (trackpad) {
                 trackpad->terminate();
                 OSSafeReleaseNULL(trackpad);
+            }
+            if (backlight) {
+                backlight->terminate();
+                OSSafeReleaseNULL(backlight);
             }
 #endif
             return false;
@@ -443,12 +625,17 @@ public:
             trackpad->terminate();
             OSSafeReleaseNULL(trackpad);
         }
+        if (backlight) {
+            backlight->terminate();
+            OSSafeReleaseNULL(backlight);
+        }
 #endif
         IOHIDDevice::stop(provider);
     }
     void free() override {
 #if NATIVE_COVER_POINTER
         OSSafeReleaseNULL(trackpad);
+        OSSafeReleaseNULL(backlight);
 #endif
         if (gateAdded) inputLoop->removeEventSource(gate);
         OSSafeReleaseNULL(inputReport);
@@ -475,4 +662,13 @@ extern "C" void sheng_keyboard_cover_tick(IOService *device) {
 extern "C" void sheng_keyboard_cover_output_sink(void (*sink)(void *, uint8_t), void *context) {
     gOutputContext = context;
     __atomic_store_n(&gOutputSink, sink, __ATOMIC_RELEASE);
+}
+extern "C" void sheng_keyboard_cover_backlight_sink(uint32_t (*get)(void *), void (*apply)(void *, uint32_t), void *context) {
+#if NATIVE_COVER_POINTER
+    __atomic_store_n(&gBacklightContext, context, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBacklightGet, get, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBacklightApply, apply, __ATOMIC_RELEASE);
+#else
+    (void)get; (void)apply; (void)context;
+#endif
 }

@@ -56,6 +56,7 @@ extern "C" void sheng_keyboard_cover_input(IOService *, const uint8_t *, uint32_
 extern "C" void sheng_keyboard_cover_enable(IOService *, bool);
 extern "C" void sheng_keyboard_cover_tick(IOService *);
 extern "C" void sheng_keyboard_cover_output_sink(void (*)(void *, uint8_t), void *);
+extern "C" void sheng_keyboard_cover_backlight_sink(uint32_t (*)(void *), void (*)(void *, uint32_t), void *);
 extern "C" void sheng_battery_keyboard_attached(int) __attribute__((weak_import));
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" int armcpu_spi_share(uint32_t, void (*)(void *), void *) __attribute__((weak_import));
@@ -1225,6 +1226,15 @@ void keyboardThread(void *, wait_result_t) {
 }
 }  // namespace
 
+namespace {
+uint32_t keyboardBacklightGet(void *) {
+    return gKb ? __atomic_load_n(&gKb->backlightWanted, __ATOMIC_ACQUIRE) : sheng_power_read_kb_backlight();
+}
+void keyboardBacklightApply(void *, uint32_t level) {
+    sheng_kb_backlight_apply(level);
+}
+}  // namespace
+
 extern "C" void sheng_keyboard_blank_changed(void) {
     if (!gKb) return;
     __atomic_fetch_add(&gKb->blankRequests, 1u, __ATOMIC_RELEASE);
@@ -1273,6 +1283,7 @@ extern "C" void sheng_keyboard_probe(void) {
     kb->backlightWanted = backlight;
     kb->lastInputMs = nowMs();
     gKb = kb;
+    sheng_keyboard_cover_backlight_sink(keyboardBacklightGet, keyboardBacklightApply, nullptr);
     thread_t thread = nullptr;
     if (kernel_thread_start(keyboardThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else fail(8, -12);
