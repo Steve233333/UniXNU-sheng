@@ -72,7 +72,7 @@ struct Bluetooth {
     unsigned log,baud;
     uint8_t address[6];
     bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
-    bool sleep_quiesced,sleep_gated_by_us;
+    bool sleep_quiesced,sleep_powered_off;
     uint8_t loop_rx[16];unsigned loop_length;
 } bt;
 constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
@@ -410,10 +410,24 @@ int powerOn() {
     }
     return e;
 }
-int powerOff() {
+int powerOff(bool hard = false) {
     if(!bt.powered)return 0;
     qbt_set_service(bt.core,false);bt.service=false;
     int e=0;
+    if(hard) {
+        irqMask(nullptr,true);disarmRxWake();
+        if(bt.clocked) {
+            if(bt.geni.state==QBT_GENI_RUN)(void)quiesce();
+            int stopped=stopEngine();if(!e)e=stopped;
+        }
+        pin(kBtEnable,kBtEnableCfg,0);IOSleep(100);
+        if(bt.clocked && !serialClock(false) && !e)e=-EIO;
+        bt.geni.state=QBT_GENI_OFF;bt.geni.rx_busy=bt.geni.tx_busy=false;
+        bt.powered=false;bt.gated=false;bt.clocked=false;
+        __atomic_store_n(&bt.rx_wake,0u,__ATOMIC_RELEASE);
+        int released=sheng_wcn_power_put(SHENG_WCN_BLUETOOTH);if(!e)e=-released;
+        return e;
+    }
     if(bt.geni.state!=QBT_GENI_OFF) {
         if(bt.gated){int resumed=clockVote(nullptr,true);if(!e)e=resumed;}
         if(bt.clocked){int shutdown=qbt_shutdown(bt.core);if(!e)e=shutdown;}
@@ -446,21 +460,16 @@ void powerResult(bool enabled,int error) {
 void sleepQuiesceOnWorker() {
     if (!bt.sleep_quiesced) {
         if (bt.powered) {
-            if (!bt.gated) {
-                int ce = clockVote(nullptr, false);
-                if (ce == 0) {
-                    bt.sleep_gated_by_us = true;
-                } else {
-                    // Fallback if IBS clockVote raced with active traffic: force UART14 DMA quiesce before platform sleep.
-                    if (bt.geni.state == QBT_GENI_RUN) (void)quiesce();
-                    irqMask(nullptr, true);
-                    uwr(nullptr, 0x2ac, 0x80000001u);
-                    if (bt.clocked && serialClock(false)) bt.gated = true;
-                    bt.sleep_gated_by_us = true;
-                }
-            } else {
-                bt.sleep_gated_by_us = false;
-            }
+            /* Stop the UART first when possible, then remove controller power instead of
+             * trusting IBS clock-stop or a vendor sleep command. A controller that wakes
+             * with its HCI engine stuck cannot be recovered through the old clock-gated
+             * transport state, so every real system sleep ends with a fresh firmware load. */
+            if (!bt.gated) (void)clockVote(nullptr, false);
+            bt.sleep_powered_off = true;
+            const int off = powerOff(true);
+            powerResult(false, off);
+        } else {
+            bt.sleep_powered_off = false;
         }
         bt.sleep_quiesced = true;
     }
@@ -469,26 +478,15 @@ void sleepQuiesceOnWorker() {
 void sleepResumeOnWorker() {
     if (!bt.sleep_quiesced) return;
     bt.sleep_quiesced = false;
-    if (!bt.powered) {bt.sleep_gated_by_us = false; return;}
-    if (bt.sleep_gated_by_us) {
-        bt.sleep_gated_by_us = false;
-        int resume = 0;
-        if (bt.gated) resume = clockVote(nullptr, true);
-        else if (bt.geni.state == QBT_GENI_STOPPED) resume = qbt_geni_resume(&bt.geni);
-        if (!resume && bt.geni.state == QBT_GENI_FAILED) resume = bt.geni.error ? bt.geni.error : -EIO;
-        if (resume) {
-            /* A long system sleep can leave the WCN UART/controller outside
-             * the state its IBS clock-stop expects.  Do not leave a "powered"
-             * but dead transport cached: power it down and surface the error
-             * to the native HCI transport so bluetoothd re-opens and brings
-             * the controller up from reset. */
-            bt.service = false;
-            (void)powerOff();
-            powerResult(false, resume);
-        } else {
-            irqMask(nullptr, false);
-        }
-    } else if (bt.geni.state == QBT_GENI_FAILED) {
+    if (bt.sleep_powered_off) {
+        bt.sleep_powered_off = false;
+        int error = powerOn();
+        if (error) (void)powerOff();
+        powerResult(true, error);
+        return;
+    }
+    if (!bt.powered) return;
+    if (bt.geni.state == QBT_GENI_FAILED) {
         int error = bt.geni.error ? bt.geni.error : -EIO;
         bt.service = false;
         (void)powerOff();
@@ -611,7 +609,7 @@ extern "C" void sheng_bt_sleep_quiesce(void) {
     const uint32_t seq = already ? __atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE)
                                  : __atomic_add_fetch(&bt.sleep_seq, 1u, __ATOMIC_ACQ_REL);
     wake(nullptr);
-    for (unsigned i = 0; i < 60u; ++i) {
+    for (unsigned i = 0; i < 400u; ++i) {
         if ((int32_t)(__atomic_load_n(&bt.sleep_acked, __ATOMIC_ACQUIRE) - seq) >= 0) break;
         IOSleep(5);
     }

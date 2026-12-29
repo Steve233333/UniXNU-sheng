@@ -64,13 +64,19 @@ local = ROOT / '.cache/firmware/sheng-gpu'
 embedded = [('_native_adreno_firmware_image', 'qcom/gmu_gen70200.bin'),
             ('_native_adreno_sqe_firmware_image', 'qcom/a740_sqe.fw'),
             ('_native_adreno_zap_image', 'qcom/sm8550/sheng/a740_zap.mbn')]
+def asm_path(path):
+    encoded = str(path).encode()
+    return '"' + ''.join(
+        '\\"' if byte == 34 else '\\\\' if byte == 92 else chr(byte) if 32 <= byte < 127 else f'\\{byte:03o}'
+        for byte in encoded) + '"'
+
 assembly = ['.section __DATA_CONST,__const']
 for label, key in embedded:
     path = local / key
     blob = path.read_bytes() if path.is_file() else b''
     if len(blob) != pins[key]['bytes'] or hashlib.sha256(blob).hexdigest() != pins[key]['sha256']:
         sys.exit('firmware %s is missing or does not match its pin' % key)
-    assembly += ['.p2align 12', '.globl ' + label, label + ':', '.incbin ' + json.dumps(str(path)), label + '_end:',
+    assembly += ['.p2align 12', '.globl ' + label, label + ':', '.incbin ' + asm_path(path), label + '_end:',
                  '.p2align 3', '.globl ' + label + '_size', label + '_size:', '.quad ' + label + '_end-' + label]
 (out / 'firmware.S').write_text('\n'.join(assembly) + '\n')
 subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Wno-incompatible-sysroot', '-c', out / 'firmware.S',
