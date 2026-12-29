@@ -551,18 +551,18 @@ compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
 input_objects = [hid_late, keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
     [SRC / (stem + '.o') for stem in ('TouchProbe', 'ButtonProbe', 'GeniSpi', 'NvtProtocol', 'NvtTouchCore', 'NvtFirmware')]
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
-# macOS native ALS IOHIDEventService (ShengAlsHidService.cpp): compiled with the same pinned public IOHIDFamily
+# macOS native IOHIDEventServices (ALS and keyboard backlight): compiled with the same pinned public IOHIDFamily
 # headers as NativeHidInput/KeyboardCover and PAC-verified against scripts/hid-event-service-<BUILD>.json.
-ALS_HID_ABI_PATH = Path(__file__).resolve().with_name(f'hid-event-service-{BUILD}.json')
-HAS_ALS_HID = MACOS and ALS_HID_ABI_PATH.is_file()
-if HAS_ALS_HID:
-    ALS_HID_DIR = OUT / 'als-hid'
-    ALS_HID_DIR.mkdir(exist_ok=True)
+EVENT_HID_ABI_PATH = Path(__file__).resolve().with_name(f'hid-event-service-{BUILD}.json')
+HAS_HID_EVENT = MACOS and EVENT_HID_ABI_PATH.is_file()
+if HAS_HID_EVENT:
+    HID_EVENT_DIR = OUT / 'hid-event'
+    HID_EVENT_DIR.mkdir(exist_ok=True)
     # Public IOHIDFamily source drops omit IOKit/hid/IOHIDEventTypes.h; supply the Apple ABI typedefs
     # and ALS event enum needed by IOHIDEvent.h / IOHIDEventService.h (PAC-checked below).
-    als_hid_inc = ALS_HID_DIR / 'include/IOKit/hid'
-    als_hid_inc.mkdir(parents=True, exist_ok=True)
-    (als_hid_inc / 'IOHIDEventTypes.h').write_text(
+    hid_event_inc = HID_EVENT_DIR / 'include/IOKit/hid'
+    hid_event_inc.mkdir(parents=True, exist_ok=True)
+    (hid_event_inc / 'IOHIDEventTypes.h').write_text(
         '#ifndef _IOKIT_HID_IOHIDEVENTTYPES_H\n'
         '#define _IOKIT_HID_IOHIDEVENTTYPES_H\n'
         '#include <stdint.h>\n'
@@ -592,71 +592,84 @@ if HAS_ALS_HID:
         '};\n'
         '#endif\n'
     )
-    als_hid_abi = json.loads(ALS_HID_ABI_PATH.read_text())
-    require(als_hid_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'ALS HIDEventService fixture of the same collection')
-    als_hid_slots = [(int(t, 16), int(d, 16)) for t, d in als_hid_abi['slots']]
-    als_hid_pure = {i for i, (t, _) in enumerate(als_hid_slots) if t == PURE_TARGET}
-    als_hid_command, i = [], 0
-    while i < len(hid_command):
-        value = hid_command[i]
-        if value == hid_source:
-            als_hid_command.append(str(ROOT / 'kits/sheng/ShengAlsHidService.cpp'))
-        elif value in ('-o', '-MF'):
-            als_hid_command += [value, str(ALS_HID_DIR / ('ShengAlsHidService.o' if value == '-o' else 'ShengAlsHidService.d'))]
+    hid_event_abi = json.loads(EVENT_HID_ABI_PATH.read_text())
+    require(hid_event_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'HIDEventService fixture of the same collection')
+    hid_event_slots = [(int(t, 16), int(d, 16)) for t, d in hid_event_abi['slots']]
+    hid_event_pure = {i for i, (t, _) in enumerate(hid_event_slots) if t == PURE_TARGET}
+    hid_event_sources = ('ShengAlsHidService', 'KeyboardBacklightHidService')
+    hid_event_objects = []
+    for stem in hid_event_sources:
+        event_command, i = [], 0
+        while i < len(hid_command):
+            value = hid_command[i]
+            if value == hid_source:
+                event_command.append(str(ROOT / 'kits/sheng' / (stem + '.cpp')))
+            elif value in ('-o', '-MF'):
+                event_command += [value, str(HID_EVENT_DIR / (stem + ('.o' if value == '-o' else '.d')))]
+                i += 1
+            elif value != '-DNATIVE_HID_SOURCE_API=1':
+                event_command.append(value)
             i += 1
-        elif value != '-DNATIVE_HID_SOURCE_API=1':
-            als_hid_command.append(value)
-        i += 1
-    als_hid_command += ['-Oz', '-I', str(ROOT / 'kits/sheng'), '-I', str(ALS_HID_DIR / 'include')]
-    run(als_hid_command, cwd=r['directory'])
-    als_hid_raw = (ALS_HID_DIR / 'ShengAlsHidService.o').read_bytes()
-    als_hid_found = object_symbols(als_hid_raw)
-    als_hid_vtables = [n for n, _, k in als_hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
-    als_hid_bindings = {n: int(v, 16) + slide for n, v in als_hid_abi['bindings'].items()}
-    als_by_div = {}
-    for idx, (_, d) in enumerate(als_hid_slots):
-        als_by_div.setdefault(d, []).append(idx)
-    als_slot_of = {}
-    for vt_name in als_hid_vtables:
-        for idx, entry in enumerate(object_vtable(als_hid_raw, als_hid_found, vt_name, len(als_hid_slots))):
-            if entry and '17IOHIDEventService' in entry[0]:
-                require(als_slot_of.setdefault(entry[0], idx) == idx, f'{entry[0]}: one slot in ShengAlsHidService vtable')
-    for name in sorted({n for n, _, k in als_hid_found if k == 1 and ('17IOHIDEventService' in n)} - set(als_hid_bindings)):
-        if name in als_slot_of:
-            slot = als_slot_of[name]
-        else:
-            matches = als_by_div.get(discriminator(name[1:]), [])
-            require(len(matches) == 1, f'{name}: one original IOHIDEventService slot with its discriminator')
-            slot = matches[0]
-        require(slot not in als_hid_pure, f'{name}: not an abstract original slot')
-        als_hid_bindings[name] = als_hid_slots[slot][0] + slide
-    for vt_name in als_hid_vtables:
-        entries = object_vtable(als_hid_raw, als_hid_found, vt_name, len(als_hid_slots))
-        require(all(entries), f'{vt_name}: at least the {len(als_hid_slots)} IOHIDEventService entries')
-        for idx, (name, word) in enumerate(entries):
-            require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == als_hid_slots[idx][1],
-                    f'{vt_name} slot {idx} ({name}) signed with the original diversity {als_hid_slots[idx][1]:#x}')
-            if '17IOHIDEventService' in name:
-                require(als_hid_bindings.get(name) == als_hid_slots[idx][0] + slide, f'{vt_name} slot {idx} ({name}) is the original entry')
-    ALS_HID_DATA = {'__ZN17IOHIDEventService10gMetaClassE', '__ZTV17IOHIDEventService'}
-    als_text, als_addrs = '.text\n.p2align 2\n', ''
-    for name, va in sorted(als_hid_bindings.items()):
+        event_command += ['-Oz', '-I', str(ROOT / 'kits/sheng'), '-I', str(HID_EVENT_DIR / 'include')]
+        run(event_command, cwd=r['directory'])
+        raw = (HID_EVENT_DIR / (stem + '.o')).read_bytes()
+        found = object_symbols(raw)
+        vtables = [n for n, _, k in found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+        hid_event_objects.append((stem, raw, found, vtables))
+    hid_event_bindings = {n: int(v, 16) + slide for n, v in hid_event_abi['bindings'].items()}
+    hid_event_by_div = {}
+    for idx, (_, d) in enumerate(hid_event_slots):
+        hid_event_by_div.setdefault(d, []).append(idx)
+    hid_event_slot_of = {}
+    for stem, raw, found, vtables in hid_event_objects:
+        for vt_name in vtables:
+            for idx, entry in enumerate(object_vtable(raw, found, vt_name, len(hid_event_slots))):
+                if entry and '17IOHIDEventService' in entry[0]:
+                    require(hid_event_slot_of.setdefault(entry[0], idx) == idx,
+                            f'{entry[0]}: one slot in {stem} vtable')
+    for stem, raw, found, vtables in hid_event_objects:
+        for name in sorted({n for n, _, k in found if k == 1 and ('17IOHIDEventService' in n)} - set(hid_event_bindings)):
+            if name in hid_event_slot_of:
+                slot = hid_event_slot_of[name]
+            else:
+                matches = hid_event_by_div.get(discriminator(name[1:]), [])
+                require(len(matches) == 1, f'{name}: one original IOHIDEventService slot with its discriminator')
+                slot = matches[0]
+            require(slot not in hid_event_pure, f'{name}: not an abstract original slot')
+            hid_event_bindings[name] = hid_event_slots[slot][0] + slide
+    for stem, raw, found, vtables in hid_event_objects:
+        for vt_name in vtables:
+            entries = object_vtable(raw, found, vt_name, len(hid_event_slots))
+            require(all(entries), f'{vt_name}: at least the {len(hid_event_slots)} IOHIDEventService entries')
+            for idx, (name, word) in enumerate(entries):
+                require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_event_slots[idx][1],
+                        f'{vt_name} slot {idx} ({name}) signed with the original diversity {hid_event_slots[idx][1]:#x}')
+                if '17IOHIDEventService' in name:
+                    require(hid_event_bindings.get(name) == hid_event_slots[idx][0] + slide,
+                            f'{vt_name} slot {idx} ({name}) is the original entry')
+    HID_EVENT_DATA = {'__ZN17IOHIDEventService10gMetaClassE', '__ZTV17IOHIDEventService'}
+    hid_event_text, hid_event_addrs = '.text\n.p2align 2\n', ''
+    for name, va in sorted(hid_event_bindings.items()):
         if name in hid_bindings:
             continue
-        if name in ALS_HID_DATA:
-            als_addrs += f'.globl {name}\n.set {name}, {va:#x}\n'
+        if name in HID_EVENT_DATA:
+            hid_event_addrs += f'.globl {name}\n.set {name}, {va:#x}\n'
         else:
-            als_addrs += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
-            als_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
-    (ALS_HID_DIR / 'als-hid-bindings.S').write_text(als_text)
-    (ALS_HID_DIR / 'als-hid-addresses.S').write_text(als_addrs)
-    for stem in ('als-hid-bindings', 'als-hid-addresses'):
-        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ALS_HID_DIR / (stem + '.S'), '-o', ALS_HID_DIR / (stem + '.o')])
-    als_hid_late = ALS_HID_DIR / 'ShengAlsHidService.late.o'
-    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengAlsHidService.cpp',
-         ALS_HID_DIR / 'ShengAlsHidService.o', als_hid_late])
-    input_objects += [als_hid_late, ALS_HID_DIR / 'als-hid-bindings.o', ALS_HID_DIR / 'als-hid-addresses.o']
-    print(f'HID ALS: {len(als_hid_bindings)} original IOHIDEventService bindings, vtables {als_hid_vtables} match the original diversities')
+            hid_event_addrs += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+            hid_event_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    (HID_EVENT_DIR / 'hid-event-bindings.S').write_text(hid_event_text)
+    (HID_EVENT_DIR / 'hid-event-addresses.S').write_text(hid_event_addrs)
+    for stem in ('hid-event-bindings', 'hid-event-addresses'):
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', HID_EVENT_DIR / (stem + '.S'),
+             '-o', HID_EVENT_DIR / (stem + '.o')])
+    for stem, raw, found, vtables in hid_event_objects:
+        event_late = HID_EVENT_DIR / (stem + '.late.o')
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+             '--globalize-symbol=__GLOBAL__sub_I_' + stem + '.cpp', HID_EVENT_DIR / (stem + '.o'), event_late])
+        input_objects.append(event_late)
+    input_objects += [HID_EVENT_DIR / 'hid-event-bindings.o', HID_EVENT_DIR / 'hid-event-addresses.o']
+    print(f'HID EVENT: {len(hid_event_bindings)} original IOHIDEventService bindings, '
+          f'vtables {[name for _, _, _, tables in hid_event_objects for name in tables]} match the original diversities')
 # The iPadOS 17 board drivers, unchanged: CPU frequency, WiFi, audio DSP (and the battery manager on it), speaker and microphone,
 # brightness, battery and panel timing. Their classes derive from xnu's own (IOService, IOUserClient, IOPMPowerSource), so the native
 # kernel flags give them the kernel's ABI. Classes registered late leave __mod_init_func; their probes run the initializers.
@@ -1241,8 +1254,9 @@ if MACOS:
                 KITS / 'SoftwareAesProbe.cpp', KITS / 'FairPlayIdentity.cpp', KITS / 'FairPlayIdentity.h',
                 KITS / 'ShengExternalDisplay.cpp',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
-    if HAS_ALS_HID:
-        sources += [KITS / 'ShengAlsHidCore.h', KITS / 'ShengAlsHidService.cpp', ALS_HID_ABI_PATH]
+    if HAS_HID_EVENT:
+        sources += [KITS / 'ShengAlsHidCore.h', KITS / 'ShengAlsHidService.cpp', KITS / 'KeyboardBacklightHidService.cpp',
+                    EVENT_HID_ABI_PATH]
 if keyboard_firmware is not None:
     sources += [keyboard_firmware]
 sources += [DEVICE / 'scripts' / name for name in ('prepare-sheng-stock-audio.py', 'sheng_stock_audio.py', 'sheng_cs35_firmware.py')]

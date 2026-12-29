@@ -4,6 +4,16 @@ extern "C" {volatile int32_t native_keyboard_stats[17];}   // KeyboardProbe.cpp'
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#if NATIVE_COVER_POINTER
+static bool failBacklightAllocate = false, failBacklightStart = false;
+class FakeCoreBrightnessBacklightService : public IOService {
+public:
+    bool start(IOService *) override {return !failBacklightStart;}
+};
+extern "C" IOService *sheng_keyboard_backlight_allocate(void) {
+    return failBacklightAllocate ? nullptr : new FakeCoreBrightnessBacklightService;
+}
+#endif
 static unsigned checks;
 #define CHECK(x) do {if (!(x)) {std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); std::exit(1);} ++checks;} while (0)
 // Parse the actual descriptor globals, including push/pop.
@@ -79,33 +89,6 @@ static void checkDescriptor() {
     }
     CHECK(tstack.empty() && sawMouse && sawTouchpad && sawVendor && sawMtInput && featureMask == 0x3fu);
 
-    // Validate the separate CoreBrightness keyboard-backlight HID application and its four feature fields.
-    Globals bg; std::vector<Globals> bstack;
-    uint32_t busage = 0;
-    bool sawBacklight = false, sawLevel = false, sawLevelFade = false, sawEnable = false, sawEnableFade = false;
-    for (size_t i = 0; i < sizeof kBacklightDescriptor;) {
-        const uint8_t tag = kBacklightDescriptor[i++];
-        const unsigned size = (tag & 3) == 3 ? 4 : tag & 3, type = (tag >> 2) & 3, key = tag >> 4;
-        CHECK(i + size <= sizeof kBacklightDescriptor);
-        uint32_t value = 0;
-        for (unsigned j = 0; j < size; ++j) value |= uint32_t(kBacklightDescriptor[i++]) << (8 * j);
-        if (type == 1) {
-            if (key == 10) bstack.push_back(bg);
-            else if (key == 11) {CHECK(!bstack.empty()); bg = bstack.back(); bstack.pop_back();}
-            else bg.v[key] = static_cast<int32_t>(value);
-        } else if (type == 2 && key == 0) busage = value;
-        else if (type == 0) {
-            if (key == 10 && value == 1 && bg.v[0] == 0xff00 && busage == 0x0f) sawBacklight = true;
-            else if (key == 11) {
-                if (busage == 1 && bg.v[8] == 1) {CHECK(bg.v[7] == 32 && bg.v[9] == 1 && bg.v[1] == 0 && bg.v[2] == 512); sawLevel = true;}
-                else if (busage == 2 && bg.v[8] == 1) {CHECK(bg.v[7] == 32 && bg.v[9] == 1 && bg.v[1] == 0); sawLevelFade = true;}
-                else if (busage == 3 && bg.v[8] == 3) {CHECK(bg.v[7] == 8 && bg.v[9] == 1 && bg.v[1] == 0 && bg.v[2] == 1); sawEnable = true;}
-                else if (busage == 4 && bg.v[8] == 3) {CHECK(bg.v[7] == 32 && bg.v[9] == 1 && bg.v[1] == 0); sawEnableFade = true;}
-            }
-            busage = 0;
-        }
-    }
-    CHECK(bstack.empty() && sawBacklight && sawLevel && sawLevelFade && sawEnable && sawEnableFade);
 #else
     CHECK(keyboard == 1 && consumer == 1 && power == 2 && pointer == 0);
 #endif
@@ -133,8 +116,8 @@ int main() {
     failCapacity = failGateAdd = failSuperStart = false;
 #if NATIVE_COVER_POINTER
     // ShengKeyboardCover first installs its own gate (call 0) and report buffer (call 0). Then ShengTrackpadCover uses gate 1,
-    // capacity 1 and super start 0; ShengKeyboardBacklightCover uses super start 1; the parent uses super start 2. A failed child
-    // is optional. A failed final parent registration rolls back both started children.
+    // capacity 1 and super start 0; the parent uses super start 1. The CoreBrightness event service is a plain IOService child.
+    // A failed child is optional; a failed final parent registration rolls back both started children.
     const uint8_t typed[9] = {5, 2, 0, 4, 0, 0, 0, 0, 0};
     auto withoutTrackpad = [&](ShengKeyboardCover *c) {
         CHECK(c->start(&provider) && c->trackpadDevice() == nullptr && c->backlightDevice() != nullptr);
@@ -151,14 +134,19 @@ int main() {
     c = new ShengKeyboardCover; CHECK(!c->start(&provider) && terminatedServices == 0);
     c->release(); CHECK(liveObjects == baseline);
     // Parent registration fails after both children started: both are terminated.
-    resetFailureCounters(); terminatedServices = 0; failSuperStartAt = 2;
+    resetFailureCounters(); terminatedServices = 0; failSuperStartAt = 1;
     c = new ShengKeyboardCover; CHECK(!c->start(&provider) && terminatedServices == 2);
     c->release(); CHECK(liveObjects == baseline);
-    // A failed backlight HID leaves typing and the trackpad running.
-    resetFailureCounters(); terminatedServices = 0; failSuperStartAt = 1;
+    // A failed CoreBrightness event service leaves typing and the trackpad running.
+    resetFailureCounters(); terminatedServices = 0; failBacklightStart = true;
     c = new ShengKeyboardCover; CHECK(c->start(&provider) && c->trackpadDevice() != nullptr && c->backlightDevice() == nullptr);
     CHECK(terminatedServices == 0);
     c->stop(&provider); c->release(); CHECK(liveObjects == baseline);
+    failBacklightStart = false;
+    failBacklightAllocate = true;
+    c = new ShengKeyboardCover; CHECK(c->start(&provider) && c->trackpadDevice() != nullptr && c->backlightDevice() == nullptr);
+    c->stop(&provider); c->release(); CHECK(liveObjects == baseline);
+    failBacklightAllocate = false;
     // A failed trackpad leaves typing and CoreBrightness backlight control running.
     resetFailureCounters(); failCapacityAt = 1; withoutTrackpad(new ShengKeyboardCover);
     resetFailureCounters(); failGateAddAt = 1; withoutTrackpad(new ShengKeyboardCover);
@@ -189,113 +177,31 @@ int main() {
 #if NATIVE_COVER_POINTER
     for (size_t i = 0; i < reports.size(); ++i) CHECK(reportSenders[i] == cover);
     ShengTrackpadCover *trackpad = cover->trackpadDevice();
-    ShengKeyboardBacklightCover *backlight = cover->backlightDevice();
+    IOService *backlight = cover->backlightDevice();
     CHECK(trackpad != nullptr && !trackpad->terminated && backlight != nullptr && !backlight->terminated);
 
-    // Property & identity isolation between I2C keyboard, built-in FIFO Apple trackpad and built-in backlight HID.
+    // Property & identity isolation between the I2C keyboard and built-in FIFO Apple trackpad.
     CHECK(cover->boolProperties.count("HIDDefaultBehavior") == 1 && cover->boolProperties["HIDDefaultBehavior"]);
     CHECK(cover->boolProperties.count("Built-In") == 0);
     CHECK(trackpad->boolProperties.count("HIDDefaultBehavior") == 0);
     CHECK(trackpad->boolProperties.count("Built-In") == 1 && trackpad->boolProperties["Built-In"]);
-    CHECK(backlight->boolProperties.count("HIDDefaultBehavior") == 0);
-    CHECK(backlight->boolProperties.count("Built-In") == 1 && backlight->boolProperties["Built-In"]);
-    CHECK(backlight->numberProperties.at("PrimaryUsagePage") == 0xff00 &&
-          backlight->numberProperties.at("PrimaryUsage") == 0x0f &&
-          backlight->numberProperties.at("KeyboardUniqueID") == 0x5348454e474b4231ULL);
     {
         OSString *kt = cover->newTransportString(), *tt = trackpad->newTransportString(), *tp = trackpad->newProductString();
         OSNumber *kv = cover->newVendorIDNumber(), *kp = cover->newProductIDNumber();
         OSNumber *tv = trackpad->newVendorIDNumber(), *tpid = trackpad->newProductIDNumber();
-        OSString *bt = backlight->newTransportString(), *bp = backlight->newProductString();
-        OSNumber *bv = backlight->newVendorIDNumber(), *bpid = backlight->newProductIDNumber();
         IOMemoryDescriptor *tdesc = nullptr;
-        IOMemoryDescriptor *bdesc = nullptr;
         CHECK(trackpad->newReportDescriptor(&tdesc) == kIOReturnSuccess && tdesc != nullptr && tdesc->length == sizeof kTrackpadDescriptor);
-        CHECK(backlight->newReportDescriptor(&bdesc) == kIOReturnSuccess && bdesc != nullptr && bdesc->length == sizeof kBacklightDescriptor);
         CHECK(kt->text == "I2C" && kv->value == 0x15d9 && kp->value == 0x00a3);
         CHECK(tt->text == "FIFO" && tp->text == "Apple Internal Keyboard / Trackpad" && tv->value == 0 && tpid->value == 0);
-        CHECK(bt->text == "I2C" && bp->text == "Keyboard Backlight" && bv->value == 0x15d9 && bpid->value == 0x00a4);
         kt->release(); tt->release(); tp->release(); kv->release(); kp->release(); tv->release(); tpid->release(); tdesc->release();
-        bt->release(); bp->release(); bv->release(); bpid->release(); bdesc->release();
-        allocated = allocations;   // two newReportDescriptor calls incremented allocations twice
+        allocated = allocations;   // newReportDescriptor incremented allocations once
     }
 
-    // CoreBrightness feature reports: 512..32 map to the WN8030 100..1 levels; report 3 preserves the level while disabling it.
-    {
-        auto feat = IOBufferMemoryDescriptor::withCapacity(1024, kIODirectionNone);
-        auto tiny = IOBufferMemoryDescriptor::withCapacity(4, kIODirectionNone);
-        const uint32_t setsBefore = fakeBacklightSets;
-        const uint32_t getsBefore = fakeBacklightGets;
-
-        feat->setLength(521);
-        CHECK(backlight->getReport(feat, kIOHIDReportTypeFeature, 1) == kIOReturnSuccess);
-        CHECK(feat->getLength() == 9 && feat->data[0] == 1 && feat->data[1] == 0 && feat->data[5] == 0);
-        feat->setLength(521);
-        CHECK(backlight->getReport(feat, kIOHIDReportTypeFeature, 3) == kIOReturnSuccess);
-        CHECK(feat->getLength() == 6 && feat->data[0] == 3 && feat->data[1] == 0);
-        CHECK(backlight->getReport(feat, kIOHIDReportTypeFeature, 2) == kIOReturnUnsupported);
-        CHECK(fakeBacklightGets == getsBefore);   // disabled report 1 returns the remembered level
-
-        // report 1 while disabled records 512 without touching hardware; enabling report 3 applies full brightness.
-        const uint8_t levelMax[] = {1, 0x00, 0x02, 0x00, 0x00, 0xe8, 0x03, 0x00, 0x00};
-        feat->setLength(sizeof levelMax); feat->writeBytes(0, levelMax, sizeof levelMax);
-        CHECK(backlight->setReport(feat, kIOHIDReportTypeFeature, 1) == kIOReturnSuccess);
-        CHECK(fakeBacklightLevel == 0 && fakeBacklightSets == setsBefore);
-        const uint8_t enableOn[] = {3, 1, 0, 0, 0, 0};
-        feat->setLength(sizeof enableOn); feat->writeBytes(0, enableOn, sizeof enableOn);
-        CHECK(backlight->setReport(feat, kIOHIDReportTypeFeature, 3) == kIOReturnSuccess);
-        CHECK(fakeBacklightLevel == 100 && fakeBacklightSets == setsBefore + 1);
-        feat->setLength(521);
-        CHECK(backlight->getReport(feat, kIOHIDReportTypeFeature, 1) == kIOReturnSuccess);
-        CHECK(feat->getLength() == 9 && feat->data[1] == 0x00 && feat->data[2] == 0x02);
-        CHECK(fakeBacklightGets == getsBefore + 1);   // enabled report 1 queries the live WN8030 level
-        feat->setLength(521);
-        CHECK(backlight->getReport(feat, kIOHIDReportTypeFeature, 3) == kIOReturnSuccess && feat->data[1] == 1);
-
-        // External boot-arg/sysctl changes show through report 1, and an ID-less feature write is accepted.
-        fakeBacklightLevel = 50;
-        feat->setLength(521);
-        CHECK(backlight->getReport(feat, kIOHIDReportTypeFeature, 1) == kIOReturnSuccess);
-        CHECK(backlight_raw_from_level(50) == get_le32(feat->data.data() + 1));
-        const uint8_t levelMinPayload[] = {0x20, 0x00, 0x00, 0x00, 0, 0, 0, 0};
-        feat->setLength(sizeof levelMinPayload); feat->writeBytes(0, levelMinPayload, sizeof levelMinPayload);
-        CHECK(backlight->setReport(feat, kIOHIDReportTypeFeature, 1) == kIOReturnSuccess);
-        CHECK(fakeBacklightLevel == 1 && fakeBacklightSets == setsBefore + 2);
-        const uint8_t disable[] = {3, 0, 0, 0, 0, 0};
-        feat->setLength(sizeof disable); feat->writeBytes(0, disable, sizeof disable);
-        CHECK(backlight->setReport(feat, kIOHIDReportTypeFeature, 3) == kIOReturnSuccess);
-        CHECK(fakeBacklightLevel == 0 && fakeBacklightSets == setsBefore + 3);
-        feat->setLength(521);
-        CHECK(backlight->getReport(feat, kIOHIDReportTypeFeature, 1) == kIOReturnSuccess && get_le32(feat->data.data() + 1) == 32);
-        feat->setLength(521);
-        CHECK(backlight->getReport(feat, kIOHIDReportTypeFeature, 3) == kIOReturnSuccess && feat->data[1] == 0);
-        const uint8_t enableAgain[] = {3, 1, 0, 0, 0, 0};
-        feat->setLength(sizeof enableAgain); feat->writeBytes(0, enableAgain, sizeof enableAgain);
-        CHECK(backlight->setReport(feat, kIOHIDReportTypeFeature, 3) == kIOReturnSuccess);
-        CHECK(fakeBacklightLevel == 1 && fakeBacklightSets == setsBefore + 4);
-        CHECK(backlight_level_from_raw(512) == 100 && backlight_level_from_raw(0) == 0 &&
-              backlight_level_from_raw(32) == 1 && backlight_level_from_raw(1) == 1);
-        CHECK(backlight_raw_from_level(0) == 0 && backlight_raw_from_level(1) == 32 && backlight_raw_from_level(100) == 512);
-
-        // Wrong type, unknown ID and undersized buffers are rejected without changing hardware.
-        const uint32_t staleSets = fakeBacklightSets;
-        CHECK(backlight->setReport(feat, kIOHIDReportTypeOutput, 1) == kIOReturnUnsupported);
-        CHECK(backlight->setReport(feat, kIOHIDReportTypeFeature, 9) == kIOReturnUnsupported);
-        feat->setLength(sizeof disable); feat->writeBytes(0, disable, sizeof disable);
-        CHECK(backlight->setReport(feat, kIOHIDReportTypeFeature, 9) == kIOReturnUnsupported);
-        feat->setLength(7); feat->writeBytes(0, levelMinPayload, 7);
-        CHECK(backlight->setReport(feat, kIOHIDReportTypeFeature, 1) == kIOReturnUnsupported);
-        feat->setLength(521);
-        CHECK(backlight->getReport(tiny, kIOHIDReportTypeFeature, 1) == kIOReturnNoSpace);
-        CHECK(fakeBacklightSets == staleSets);
-
-        // Restore an enabled, nonzero virtual state for later lifecycle checks.
-        const uint8_t restore[] = {3, 1, 0, 0, 0, 0};
-        feat->setLength(sizeof restore); feat->writeBytes(0, restore, sizeof restore);
-        CHECK(backlight->setReport(feat, kIOHIDReportTypeFeature, 3) == kIOReturnSuccess);
-        feat->release(); tiny->release();
-        allocated = allocations;
-    }
+    // The native CoreBrightness service consumes this callback pair for the WN8030 worker.
+    const uint32_t setsBefore = fakeBacklightSets;
+    sheng_keyboard_backlight_apply_level(73);
+    CHECK(fakeBacklightLevel == 73 && fakeBacklightSets == setsBefore + 1);
+    CHECK(sheng_keyboard_backlight_get_level() == 73);
 
     // All 6 Feature Reports must shrink simpleGetReport's 521-byte descriptor length to (1 + payload_len).
     {

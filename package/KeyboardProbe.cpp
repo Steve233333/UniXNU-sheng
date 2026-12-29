@@ -51,6 +51,10 @@ extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" void sheng_keyboard_cover_static_init(void) __asm__("__GLOBAL__sub_I_KeyboardCover.cpp");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" void sheng_keyboard_backlight_static_init(void) __asm__("__GLOBAL__sub_I_KeyboardBacklightHidService.cpp")
+    __attribute__((weak_import));
+#endif
 extern "C" IOService *sheng_keyboard_cover_allocate(void);
 extern "C" void sheng_keyboard_cover_input(IOService *, const uint8_t *, uint32_t);
 extern "C" void sheng_keyboard_cover_enable(IOService *, bool);
@@ -476,6 +480,9 @@ bool registerClass() {
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) return false;
     sheng_keyboard_cover_static_init();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (&sheng_keyboard_backlight_static_init) sheng_keyboard_backlight_static_init();
+#endif
     if (OSMetaClass::postModLoad(handle)) return false;
     kb->classRegistered = true;
     return true;
