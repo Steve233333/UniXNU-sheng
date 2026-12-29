@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host ASan/UBSan and wiring checks for ShengDp (USB-C DisplayPort Alt-Mode)."""
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -113,9 +114,24 @@ for marker in (
     'dpQuiesceLinkLocked',
     'wr32(p0, SHENG_DP_P0_TIMING_ENG_EN, 0u)',
     'wr32(m, SHENG_DPU_MERGE3D2 + 0x004u, 0u)',
+    'sheng_dp_hotplug_owner',
+    'sheng_dp_hotplug_token',
+    'sheng_dp_hotplug_current',
+    'sheng_dp_clear_hotplug_cb',
+    'dbg ctl1=%x/%x/%x/%x i0=%x/%x',
 ):
     if marker not in dp_src:
         raise SystemExit(f'FAIL: ShengDp.cpp missing Phase 3 {marker!r}')
+stop_fn = dp_src[dp_src.index('bool dpDpuStopLocked('):dp_src.index('bool dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {')]
+for stop_marker in (
+    'SHENG_DPU_CTL1 + 0x030u',
+    'SHENG_DPU_CTL1 + 0x01cu',
+    'SHENG_DPU_CTL1 + 0x128u',
+    'SHENG_DPU_FLUSH_PERIPH',
+    'dispccEnablePixelClk(',
+):
+    if stop_marker not in stop_fn:
+        raise SystemExit(f'FAIL: dpDpuStopLocked() missing {stop_marker!r}')
 phy_aux_fn = dp_src[dp_src.index('bool phyAuxInit('):dp_src.index('void phyCalibrateAux(')]
 if 'dpQuiesceLinkLocked(st, true)' not in phy_aux_fn:
     raise SystemExit('FAIL: phyAuxInit() must quiesce active link/pixel clocks before DP_PHY_CTRL SW_RESET_PLL')
@@ -148,6 +164,12 @@ for marker in (
     'isMainDisplay() override { return false; }',
     'native_legacy_relbufinfo_notify_dispatch',
     'native_legacy_hotplug_notify',
+    'sheng_dp_hotplug_token',
+    'sheng_dp_hotplug_current',
+    'sheng_dp_set_hotplug_cb_ex',
+    'sheng_dp_clear_hotplug_cb',
+    'tryStopDpuAndReleaseSlots',
+    'directSlotMatchesUbwc',
     'extCleanDcachePoC',
     'sheng_external_display_allocate',
     'native_legacy_ioav_color(2, 8, 0, 0, 0, 1,',
@@ -179,11 +201,42 @@ for marker in ('ShengExternalDisplay.cpp', '__ZTV20ShengExternalDisplay', '__GLO
     if marker not in bld_src:
         raise SystemExit(f'FAIL: build-gop-legacy-display-27.py missing {marker!r}')
 
-ufs_path = ROOT / 'drivers/ShengUfs/NativeUfs.cpp'
-if ufs_path.is_file():
-    ufs_src = ufs_path.read_text()
-    if 'kDpuSlots = 8' not in ufs_src and 'kDpuSlots = kDpuSmmuSlots' not in ufs_src:
-        raise SystemExit('FAIL: ShengUfs NativeUfs.cpp missing DPU slot count')
+# Compile the display's declarations against the actual UFS window when available.
+# Standalone device checks still validate the external allocation without submodules.
+slot_check = '#include <stdint.h>\n#include <stddef.h>\n'
+for name in ('kExtSmmuSlotBase', 'kExtDirectSlots', 'kExtScratchSlot', 'kExtMaxPages'):
+    declaration = re.search(rf'^constexpr unsigned {name}\s*=\s*[^;]+;', ext_src, re.M)
+    if not declaration:
+        raise SystemExit(f'FAIL: missing external display constant {name}')
+    slot_check += declaration.group() + '\n'
+slot_check += '''
+static_assert(kExtSmmuSlotBase == 4 && kExtDirectSlots == 3);
+static_assert(kExtScratchSlot == kExtSmmuSlotBase + kExtDirectSlots);
+static_assert(kExtMaxPages == 8192);
+'''
+ufs = ROOT / 'drivers/ShengUfs'
+includes = ['-I', str(ufs)]
+if (ufs / 'NativeUfs.cpp').is_file():
+    slot_check += '''
+#include "SmmuTakeover.h"
+static_assert(kDpuSmmuSlots > kDpuSmmuWritebackSlot && kDpuSmmuWritebackSlot == 12);
+static_assert(kExtScratchSlot < kDpuSmmuWritebackSlot);
+static_assert(kExtMaxPages <= kDpuSmmuSlotPages);
+'''
+    for gop in (ROOT / 'drivers/GopFramebuffer', ROOT.parent / 'GopFramebuffer',
+                ROOT.parent / 'UniXNU/drivers/GopFramebuffer'):
+        if (gop / 'NativeDpuBackend.h').is_file():
+            includes += ['-I', str(gop)]
+            slot_check += '''
+#include "NativeDpuBackend.h"
+constexpr unsigned dpSlots = ((1u << (kExtDirectSlots + 1)) - 1) << kExtSmmuSlotBase;
+static_assert((native_dpu::kDefaultSlotMaskMultiDpSafe & dpSlots) == 0);
+static_assert(native_dpu::kMaxDirectSlots <= kDpuSmmuWritebackSlot);
+static_assert(native_dpu::kMaxSlotPages <= kDpuSmmuSlotPages);
+'''
+            break
+subprocess.run(['c++', '-std=c++17', '-fsyntax-only', '-x', 'c++', *includes, '-'],
+               input=slot_check, text=True, check=True)
 
 bde_src = (PACKAGE / 'BootDiagExport.c').read_text()
 for marker in ('unixnu_dp_status', 'unixnu_dp_ctrl', 'd_dp_status[] BDE_DC', 'd_dp_ctrl[] BDE_DC'):
@@ -196,5 +249,193 @@ if dwc3_path.is_file():
     for marker in ('qcom_ps5169_set_mode', 'qcom_qmp_set_dp_mode', 'gPhyMuxLock', 'gDpModeActive', 'gDpFourLane', 'gDpReverse'):
         if marker not in dwc3_src:
             raise SystemExit(f'FAIL: QcomDwc3.cpp missing {marker!r}')
+
+def extract_brace_block(src, signature):
+    start = src.index(signature)
+    opening = src.index('{', start)
+    depth, end = 1, opening + 1
+    while depth:
+        depth += (src[end] == '{') - (src[end] == '}')
+        end += 1
+    return src[start:end]
+
+# Exercise real ShengExternalDisplay stop-pin (B1) and UBWC slot-matching/selection (M7/M8) methods.
+with tempfile.TemporaryDirectory() as tmp:
+    t = Path(tmp)
+    ext_inc = '\n\n'.join([
+        extract_brace_block(ext_src, 'void releaseDirectSlots()'),
+        extract_brace_block(ext_src, 'bool tryStopDpuAndReleaseSlots()'),
+        extract_brace_block(ext_src, 'bool directSlotMatchesUbwc('),
+        extract_brace_block(ext_src, 'int mapDirectSlot('),
+    ])
+    (t / 'ext_methods.inc').write_text(ext_inc + '\n')
+    ext_cpp = t / 'ext_slot_stop_host.cpp'
+    ext_cpp.write_text(r'''#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include "ShengDpCore.h"
+
+using addr64_t = uint64_t;
+using IOByteCount = uint64_t;
+using IOReturn = int;
+constexpr IOReturn kIOReturnSuccess = 0;
+constexpr unsigned kIOMemoryMapperNone = 0;
+constexpr unsigned kExtDirectSlots = 3;
+constexpr unsigned kExtSmmuSlotBase = 4;
+constexpr unsigned kExtMaxPages = 8192;
+
+struct OSObject {
+    int refs = 1;
+    void retain() { ++refs; }
+    void release() { assert(refs > 0); --refs; }
+};
+struct IOMemoryDescriptor : OSObject {
+    uint64_t pa = 0;
+    uint64_t len = 4096;
+    int prepares = 0;
+    IOReturn prepare() { ++prepares; return kIOReturnSuccess; }
+    void complete() { assert(prepares > 0); --prepares; }
+    IOByteCount getLength() const { return len; }
+    addr64_t getPhysicalSegment(IOByteCount off, IOByteCount *outLen, unsigned) const {
+        if (off >= len) { if (outLen) *outLen = 0; return 0; }
+        if (outLen) *outLen = len - off;
+        return pa + off;
+    }
+};
+#define OSSafeReleaseNULL(p) do { if (p) { (p)->release(); (p) = nullptr; } } while (0)
+struct IOTimerEventSource {
+    unsigned cancels = 0, timeouts = 0, lastMs = 0;
+    void cancelTimeout() { ++cancels; }
+    void setTimeoutMS(unsigned ms) { ++timeouts; lastMs = ms; }
+};
+
+static volatile uint32_t native_ufs_dpu_state = 0x80000000u;
+static uint32_t gSlotMapped[8];
+static uint64_t gSlotAnchor[8];
+static unsigned gUnmaps = 0;
+static bool gStopSucceeds = true;
+static IOMemoryDescriptor *gRegComp = nullptr;
+static bool gRegReady = false;
+static uint32_t gRegTotal = 0, gRegOff = 0, gRegPitch = 0, gRegFlag = 0;
+
+static uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
+    assert(slot < 8);
+    if (!pages || !count) {
+        if (gSlotMapped[slot]) ++gUnmaps;
+        gSlotMapped[slot] = 0u;
+        return 1u;
+    }
+    gSlotMapped[slot] = 0x40000000u + slot * 0x04000000u;
+    return gSlotMapped[slot];
+}
+static void native_dpu_set_scanout_slot(unsigned slot, uint64_t pa) {
+    assert(slot < 8);
+    gSlotAnchor[slot] = pa;
+}
+static bool sheng_dp_dpu_stop(void) { return gStopSucceeds; }
+static bool native_dpu_ubwc_ready(void) { return true; }
+static bool native_dpu_retain_ubwc_companion(uint64_t, IOMemoryDescriptor **out_comp,
+                                             uint32_t *tot, uint32_t *off, uint32_t *pitch, uint32_t *flag) {
+    if (!gRegReady || !out_comp) return false;
+    *out_comp = gRegComp;
+    if (gRegComp) { gRegComp->retain(); gRegComp->prepare(); }
+    if (tot) *tot = gRegTotal;
+    if (off) *off = gRegOff;
+    if (pitch) *pitch = gRegPitch;
+    if (flag) *flag = gRegFlag;
+    return true;
+}
+static bool native_dpu_query_ubwc_surface(uint64_t, uint32_t *tot, uint32_t *off, uint32_t *pitch, uint32_t *flag) {
+    if (!gRegReady) return false;
+    if (tot) *tot = gRegTotal;
+    if (off) *off = gRegOff;
+    if (pitch) *pitch = gRegPitch;
+    if (flag) *flag = gRegFlag;
+    return true;
+}
+static bool native_dpu_ubwc_companion_matches(uint64_t, const IOMemoryDescriptor *comp_desc, bool cur_active) {
+    return (gRegReady == cur_active) && (!gRegReady || gRegComp == comp_desc);
+}
+
+struct ExtHarness {
+    struct DirectSlot {
+        OSObject *surface;
+        IOMemoryDescriptor *memory;
+        IOMemoryDescriptor *compMemory;
+        uint32_t iova;
+        uint64_t used;
+        uint64_t anchorPhysical;
+        ShengDpUbwc ubwc;
+    };
+    DirectSlot directSlots[kExtDirectSlots]{};
+    uint64_t pageListBuf[kExtMaxPages]{};
+    uint64_t *pageList = pageListBuf;
+    uint64_t directClock = 0;
+    int shownSlot = -1;
+    int pendingSlot = -1;
+    uint32_t activeWidth = 1920u;
+    uint32_t activeHeight = 1080u;
+    bool pendingDpuStop = false;
+    IOTimerEventSource timer{};
+    IOTimerEventSource *stopRetryTimer = &timer;
+#include "ext_methods.inc"
+};
+
+int main() {
+    ExtHarness h{};
+    OSObject surf{};
+    IOMemoryDescriptor linMem{}; linMem.pa = 0x80000000ull; linMem.len = 1920u * 1080u * 4u;
+    const uint32_t off1 = 0x10000u, pitch1 = 1920u * 4u, flag1 = 192u, tot1 = off1 + pitch1 * 1088u;
+    IOMemoryDescriptor compA{}; compA.pa = 0x90000000ull; compA.len = tot1;
+    IOMemoryDescriptor compB{}; compB.pa = 0x92000000ull; compB.len = tot1;
+
+    // 1. Map surface with UBWC companion A into a direct slot, mark it as shownSlot.
+    gRegReady = true; gRegComp = &compA; gRegTotal = tot1; gRegOff = off1; gRegPitch = pitch1; gRegFlag = flag1;
+    const int s0 = h.mapDirectSlot(&surf, &linMem);
+    assert(s0 >= 0 && s0 < int(kExtDirectSlots));
+    assert(h.directSlots[s0].compMemory == &compA && gSlotMapped[kExtSmmuSlotBase + s0] != 0u);
+    h.shownSlot = s0;
+
+    // 2. Replace companion A with companion B while s0 is live (shownSlot).
+    //    mapDirectSlot() MUST NOT return stale s0; it must keep s0 pinned and map B into another slot!
+    gRegComp = &compB;
+    const int s1 = h.mapDirectSlot(&surf, &linMem);
+    assert(s1 >= 0 && s1 != s0 && h.directSlots[s0].compMemory == &compA && h.directSlots[s1].compMemory == &compB);
+    assert(gSlotMapped[kExtSmmuSlotBase + s0] != 0u && gSlotMapped[kExtSmmuSlotBase + s1] != 0u);
+    assert(compA.refs == 2 && compB.refs == 2);
+
+    // 3. Same descriptor compB with changed layout metadata must fail directSlotMatchesUbwc() and remap!
+    h.shownSlot = s1; // s1 live with old layout; s0 is now retired!
+    gRegOff = off1 + 0x4000u; gRegTotal = gRegOff + pitch1 * 1088u; compB.len = gRegTotal;
+    assert(!h.directSlotMatchesUbwc(h.directSlots[s1]));
+    const int s2 = h.mapDirectSlot(&surf, &linMem);
+    assert(s2 >= 0 && s2 != s1 && h.directSlots[s2].ubwc.pixel_offset == gRegOff);
+    assert(h.directSlots[s1].compMemory == &compB); // live stale slot s1 kept pinned
+
+    // 4. Failed sheng_dp_dpu_stop() MUST NOT unmap or release direct slots and MUST arm retry timer.
+    gStopSucceeds = false;
+    const unsigned unmapsBefore = gUnmaps;
+    assert(!h.tryStopDpuAndReleaseSlots());
+    assert(h.pendingDpuStop && h.timer.timeouts == 1u && h.timer.lastMs == 100u);
+    assert(gUnmaps == unmapsBefore && h.directSlots[s1].surface == &surf && gSlotMapped[kExtSmmuSlotBase + s1] != 0u);
+
+    // 5. Once stop succeeds, tryStopDpuAndReleaseSlots() cancels retry and cleanly releases all slots.
+    gStopSucceeds = true;
+    assert(h.tryStopDpuAndReleaseSlots());
+    assert(!h.pendingDpuStop && h.timer.cancels == 1u && h.shownSlot == -1 && h.pendingSlot == -1);
+    assert(gSlotMapped[4] == 0u && gSlotMapped[5] == 0u && gSlotMapped[6] == 0u);
+    assert(surf.refs == 1 && linMem.refs == 1 && linMem.prepares == 0);
+    assert(compA.refs == 1 && compA.prepares == 0 && compB.refs == 1 && compB.prepares == 0);
+
+    std::printf("PASS: ShengExternalDisplay stop-pin and UBWC slot match/selection host test\n");
+    return 0;
+}
+''')
+    ext_exe = t / 'ext_slot_stop_host'
+    subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                    '-Wno-tautological-pointer-compare', '-Wno-address', '-Wno-unknown-warning-option',
+                    '-O1', '-g', *sanitize,
+                    '-I', str(PACKAGE), '-I', str(t), str(ext_cpp), '-o', str(ext_exe)], check=True)
+    print(subprocess.run([str(ext_exe)], check=True, capture_output=True, text=True).stdout.strip())
 
 print('PASS: sheng USB-C DP host tests and wiring invariants')

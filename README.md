@@ -13,7 +13,7 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 | --- | --- | --- |
 | CPU | ✅ Working | SM8550 8-core, 16K/4K hybrid, Edge, DVFS, DDR BCM, thermal |
 | GPU | ✅ Working | Adreno 740 (`NativeMetal`), DCVS, LLCC |
-| Internal Display | ✅ Working | 120 Hz dual-DSI, DPU 9.0 UBWC 4.0 scanout, HW VSync, backlight |
+| Internal Display | ✅ Working | 120 Hz dual-DSI, DPU 9.0 multi-layer scanout (3 default, up to 4), UBWC 4.0, HW VSync, backlight |
 | External Display | ✅ Working | USB-C DP Alt-Mode, DPU 9.0 UBWC 4.0, HW VSync, hotplug |
 | Video Decode | ✅ Working | `QcomIris` + VideoToolbox HW decode (H.264 / HEVC / VP9 / AV1) |
 | Storage | ✅ Working | Native UFS root, persistent APFS Data |
@@ -27,33 +27,48 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 | Battery & Charge | ✅ Working | Dual-gauge, PD/MiPPS, official thermal & bypass, pogo coordination |
 | Sleep & Wake | ✅ Working | Display standby, lid/power-button sleep & wake, core PSCI wait |
 | Ambient Light | ✅ Working | QMI/SNS ALS auto-brightness |
-| Fingerprint | ✅ Working | FPC1020 TA, `Xiaomi Fingerprint.app`, `sudo` PAM (owner TAs) |
+| Touch ID | ✅ Working | Native Touch ID (FPC1020 + `NativeTouchID` / `sheng-biometricd`, auto TA extraction) |
 | Buttons & LED | ✅ Working | Power/volume keys, status LED |
 | Camera | ✅ Working | Virtual UVC 1.1 (`QcomCamera` via `cam=1`) |
 | Apple Services | ✅ Working | Apple ID / iCloud, Mac App Store, AirPlay, Apple Music |
 
+### Checking internal display layers
+
+On macOS 27.3 (`26C5035r`), take two snapshots with
+`sysctl -n kern.unixnu_disp_diag` during native video playback on the internal
+panel. Compare the `[dpu9 layers]` **latched** counters for 0 through 4 layers.
+Three layers are enabled by default (four is the limit via `dpu-layers=4`). The compositor can combine several windows into one surface.
+
+The `[dpu9 video]` row counts video submissions and transitions off video.
+After a flush, `done` requires the CTL bits to clear and both DSI links to
+advance. `wait_left` and `wait_right` count submissions that waited on one
+link. `catchup` counts cases where the slower link caught up while its peer
+stayed still. Check `superseded` when a stop replaces a pending flush.
+Dedicated cursor and CPU video writeback support depend on the GOP frontend.
+
 ## Setup, CI Build, and Flashing
 
-### 1. Fork and Pin Release
+### 1. Fork and Select Release
 
-Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). Always run CI from the commit/tag pinned by the latest Release (e.g. `v1.0.0`).
+Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). Run CI from the latest Release tag or `main`.
+
+> **Note**: [configs/companion-pins.toml](configs/companion-pins.toml) pins `UniXNU`, `NativeMetal`, and `uefi-sheng` automatically, so leave `unixnu_ref` and `nativemetal_ref` empty.
 
 ### 2. Account, Seed, and Data Size
 
 - **Username / Password**: Default admin is `unixnu` (auto-login, OOBE skipped). Set GitHub Secret `UNIXNU_LAB_PASSWORD` (defaults to `password`; change after login). Local builds accept `--user NAME:PASSWORD` in `make-macos-data-seed.py`.
-- **Seed (optional)**: Input `unique_chip_id` or Secret `UNIXNU_UNIQUE_CHIP_ID` (8 hex digits, default `00000001`). `aks-data-identity=2` generates a unique AKS ID per device; a custom seed also sets unique Wi-Fi/BT MACs.
+- **Seed (optional)**: Input `unique_chip_id` or Secret `UNIXNU_UNIQUE_CHIP_ID` (8 hex digits, default `00000001`). Fresh Data initialization (`aks-data-identity=2`) generates a unique AKS ID per device, while normal boots/upgrades default to `aks-data-identity=1` to preserve existing keychains and Apple ID logins; a custom seed also sets unique Wi-Fi/BT MACs.
 - **Data Size (`data_size_gib`)**: Default `210` GiB (`215` GiB on iPadOS 27). Set `data_size_gib` for dual-boot or partitions under 210 GiB (used when `init_data=true`).
 
 ### 3. Optional Proprietary Files
 
-- **Fingerprint (optional)**: Extract signed `fpcsheng.mbn` + `keymint.mbn` (matching `firmware/fingerprint/manifest.json`) from your `sheng` dump. Place in `.cache/firmware/qcom/sm8550/sheng/` (local build) or `/private/var/ngpu/firmware/qcom/sm8550/sheng/` (on device), reboot, and enroll in `Xiaomi Fingerprint.app`.
 - **Apple Music FairPlay (optional)**: Works via `MusicBridge` (EME) out of the box. For native FairPlay, extract `libCoreFP.so`, `libFPDIFor3P.so`, `libCoreADI.so`, `libCoreLSKD.so`, and `libstoreapi.so` from an `arm64-v8a` Android Apple Music APK to `/private/var/db/unixnu-corefp/lib/` on the tablet and reload `org.unixnu.corefp-helper`.
 
 ### 4. Official Apple IPSW and Root Image (First Install)
 
 1. Download Apple's `UniversalMac_27.3_26C5035r_Restore.ipsw` (URL in `UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml`).
 2. Partition per the [dual-system guide](https://unixnu.com/porting/dual-system-partition) (or dedicate `userdata`).
-3. Build `userdata-root.img` in `UniXNU`:
+3. Check out `UniXNU` at the commit pinned in `configs/companion-pins.toml` and build `userdata-root.img`:
 
 ```sh
 ./unixnu build userdata -D ../UniXNU-sheng --os macos-27 --ipsw /path/to/UniversalMac_27.3_26C5035r_Restore.ipsw --dry-run
@@ -62,7 +77,7 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). Always run C
 
 ### 5. Run CI
 
-In your fork: **Actions -> `package` -> Run workflow**, pick the **Release tag/commit** (e.g. `v1.0.0`), set `os=macos`, `page_size=16k`, `ram` (`8gb`/`12gb`/`16gb`/`all`), `init_data=true`, and `data_size_gib` if needed. Download `images-macos-16k-*` (and optionally back up `installation-seed-macos-16k`).
+In your fork: **Actions -> `package` -> Run workflow**, pick the latest Release tag or `main`, leave `unixnu_ref` and `nativemetal_ref` empty (pinned automatically by `configs/companion-pins.toml`), and set `os=macos`, `page_size=16k`, `ram` (`8gb`/`12gb`/`16gb`/`all`), `init_data=true`, and `data_size_gib` if needed. Download `images-macos-16k-*` (and optionally back up `installation-seed-macos-16k`).
 
 ### 6. Flash (Match RAM SKU)
 

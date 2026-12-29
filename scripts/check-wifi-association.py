@@ -3,6 +3,7 @@
 from pathlib import Path
 import hashlib
 import json
+import os
 import subprocess
 
 root = Path(__file__).resolve().parents[1]
@@ -18,7 +19,7 @@ def section(start, end):
 types = 'struct assoc_parameters {' + section('struct assoc_parameters {', 'struct link_event')
 assertions = 'static_assert(sizeof(assoc_parameters)' + section(
     'static_assert(sizeof(assoc_parameters)', 'static_assert(sizeof(channels_list)')
-decoder = 'int copy_in(' + section('int copy_in(', 'unsigned gResultsShown;')
+decoder = 'int copy_in(' + section('int copy_in(', '// The regulatory country')
 join = 'int associate(apple80211req &rq) {' + section('case kAssociate: {', 'case kDisassociate:')
 events = section('// events\n', 'using channel')
 link_type = 'struct link_event {' + section('struct link_event {', 'static_assert(sizeof(scan_result)')
@@ -51,9 +52,14 @@ prefix = r'''
 #include "ShengPowerPolicy.h"
 volatile uint32_t sheng_power_mode = SHENG_PM_AUTO;
 static volatile uint32_t gPowerSaveMode;
+static uint32_t sheng_wifi_scan_diag[8];
 static uint64_t gLastPsScanMs;
+static uint64_t gNeighbourRefresh;
+static uint32_t gWifiSleeping;
 static uint64_t mock_now_ms = 100000;
 static int mock_bss_count, pool_trims;
+static sheng_wifi_bss_snapshot gScanCacheBefore;
+static inline void scanStat(unsigned i) { __atomic_fetch_add(&sheng_wifi_scan_diag[i], 1u, __ATOMIC_RELAXED); }
 static void nw_wifi_buffer_pool_trim_mock() { ++pool_trims; }
 #define nw_wifi_buffer_pool_trim nw_wifi_buffer_pool_trim_mock
 using test_user_addr_t = uintptr_t;
@@ -62,6 +68,7 @@ struct apple80211req { uint32_t req_len; user_addr_t req_data; uint32_t req_kern
 static bool copy_fault, gUserJoin, gKeyed, gKeepJoin, had_bssid, had_key;
 static sheng_wifi_air gAir;
 static uint64_t gLinkUpMs;
+struct { uint32_t mhz[SHENG_WIFI_SCAN_FREQUENCIES]; uint32_t count; bool wildcard, success; unsigned active; } gScanPending;
 static uint64_t continuous_ms() { return mock_now_ms; }
 static constexpr uint32_t kScanReq = 10, kScanTypeCached = 3;
 static bool gPower = true, gLinkSuppressed, gAssocModern, gJoinPending;
@@ -79,7 +86,7 @@ static int power_calls, last_power;
 static void nw_wifi_power_mock(int enabled) { power_calls++; last_power = enabled; }
 static void (*sheng_wifi_awdl_radio_power)(int) = nullptr;
 static void sheng_wifi_wake() {}
-static unsigned gScanning, gScanCursor, gResultsShown, scan_calls;
+static unsigned gScanning, gScanCursor, scan_calls;
 static int scan_error;
 static void *gCachedScan;
 static constexpr int kMillisecondScale = 1;
@@ -88,8 +95,10 @@ static void *thread_call_allocate(void (*)(void *, void *), void *) { return rei
 static void clock_interval_to_deadline(unsigned, int, uint64_t *value) { *value = 1; }
 static void thread_call_enter_delayed(void *, uint64_t) {}
 static int nw_wifi_bss_count_mock() { return mock_bss_count; }
+static int nw_wifi_bss_get_mock(int, nw_bss_info *) { return 1; }
 static int nw_wifi_scan_mock(const uint8_t *, size_t length) { assert(length <= 32); scan_calls++; return scan_error; }
 #define nw_wifi_bss_count nw_wifi_bss_count_mock
+#define nw_wifi_bss_get nw_wifi_bss_get_mock
 static int nw_wifi_scan_frequencies_mock(const uint8_t *ssid, size_t length, const uint32_t *, size_t) {
     return nw_wifi_scan_mock(ssid, length);
 }
@@ -389,10 +398,11 @@ int main() {
     puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save and Apple80211 status IOCTLs");
 }
 '''
-unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + ps_helper + notifications + callbacks + power + power_get + scan + auth + ps_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
+unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + notifications + ps_helper + callbacks + power + power_get + scan + auth + ps_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
 (out / 'test.cpp').write_text(unit)
-subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
-                '-fsanitize=address,undefined', '-I', str(root / 'drivers/Ath12kWifi/include'), '-I', str(root / 'package'),
+sanitize = [] if os.environ.get('SHENG_NO_SANITIZE') == '1' else ['-fsanitize=address,undefined']
+subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g', *sanitize,
+                '-I', str(root / 'drivers/Ath12kWifi/include'), '-I', str(root / 'package'),
                 str(out / 'test.cpp'), '-o', str(out / 'test')], check=True)
 subprocess.run([str(out / 'test')], check=True)
 (out / 'report.json').write_text(json.dumps({

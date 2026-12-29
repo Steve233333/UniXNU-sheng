@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host tests of WifiNet.cpp's SCAN_CACHE_UPDATED (event 15) publication."""
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -17,13 +18,14 @@ events = section('// events\n', 'using channel')
 visible = 'void visible_status(' + section('void visible_status(', '// ---- published scan cache changes ----')
 cache = '// ---- published scan cache changes ----' + section(
     '// ---- published scan cache changes ----', '// ---- what the module tells us ----')
-done = 'void on_scan_done() {' + section('void on_scan_done() {', '// A scan answered from the cache')
+done = 'void on_scan_done(' + section('void on_scan_done(', '// A scan answered from the cache')
 
 prefix = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include "WifiScan.h"
 #include "WifiScanPolicy.h"
 
 enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };
@@ -53,8 +55,10 @@ struct nw_wifi_status {
 
 static bool gPower = true, gLinkSuppressed;
 static unsigned gScanning = 1, gScanCursor;
+static struct { uint32_t mhz[SHENG_WIFI_SCAN_FREQUENCIES]; uint32_t count; bool wildcard, success; unsigned active; } gScanPending;
 static uint32_t gWifiSleeping;
 static uint64_t gNowMs;
+static sheng_wifi_air gAir;
 static sheng_wifi_bss_snapshot gScanCacheBefore;
 static nw_wifi_status gPhysical;
 static nw_bss_info gBss[8];
@@ -73,6 +77,16 @@ static int nw_wifi_bss_get(int i, nw_bss_info *out) {
     return 0;
 }
 static void post_event(uint32_t code, const void *, size_t) { gEvents.push_back(code); }
+
+void on_scan_done(int success);
+void on_scan_cache_updated();
+static void finish_scan(bool success = true) {
+    gScanPending.active = 1;
+    gScanPending.success = false;
+    gScanPending.wildcard = false;
+    on_scan_done(success);
+    on_scan_cache_updated();
+}
 
 static void reset(uint32_t state = NW_STA_IDLE) {
     gEvents.clear();
@@ -110,7 +124,7 @@ int main() {
     assert(gScanCacheBefore.active && gScanCacheBefore.count == 1);
     gNowMs += 2000;
     gBss[0].age_ms = 7000;
-    on_scan_done();
+    finish_scan();
     assert((gEvents == std::vector<uint32_t>{kEvScanDone}));
     assert(gScanning == 0 && gScanCursor == 0 && !gScanCacheBefore.active);
 
@@ -120,7 +134,7 @@ int main() {
     begin_scan_cache_snapshot();
     gNowMs += 2000;
     gBss[0].age_ms = 800;
-    on_scan_done();
+    finish_scan();
     assert((gEvents == std::vector<uint32_t>{kEvScanDone, kEvScanCacheUpdated}));
 
     // A BSS absent from the before snapshot is a changed published list.
@@ -129,7 +143,7 @@ int main() {
     begin_scan_cache_snapshot();
     gNowMs += 1000;
     add_bss(2, 5180, 50);
-    on_scan_done();
+    finish_scan();
     assert((gEvents == std::vector<uint32_t>{kEvScanDone, kEvScanCacheUpdated}));
 
     // The joined network reads age zero by contract and must not count as refreshed.
@@ -140,7 +154,7 @@ int main() {
     begin_scan_cache_snapshot();
     assert(gScanCacheBefore.count == 0);
     gNowMs += 5000;
-    on_scan_done();
+    finish_scan();
     assert((gEvents == std::vector<uint32_t>{kEvScanDone}));
 
     // Power-off and sleep suppress the cache notification while keeping the scan completion.
@@ -150,7 +164,7 @@ int main() {
     gNowMs += 1000;
     gBss[0].age_ms = 50;
     gPower = false;
-    on_scan_done();
+    finish_scan();
     assert((gEvents == std::vector<uint32_t>{kEvScanDone}) && !gScanCacheBefore.active);
 
     reset();
@@ -159,13 +173,14 @@ int main() {
     gNowMs += 1000;
     gBss[0].age_ms = 50;
     gWifiSleeping = 1;
-    on_scan_done();
+    finish_scan();
     assert((gEvents == std::vector<uint32_t>{kEvScanDone}));
 
     gScanCacheBefore.active = 0;
     gEvents.clear();
-    on_scan_done();
-    assert((gEvents == std::vector<uint32_t>{kEvScanDone}));
+    finish_scan();
+    finish_scan(false);
+    assert((gEvents == std::vector<uint32_t>{kEvScanDone, kEvScanDone}));
 }
 '''
 
@@ -173,9 +188,10 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'wifi-scan-cache-host'
     unit = Path(tmp) / 'test.cpp'
     unit.write_text(prefix + events + visible + cache + done + body)
+    sanitize = [] if os.environ.get('SHENG_NO_SANITIZE') == '1' else ['-fsanitize=address,undefined']
     build = subprocess.run([
         'clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
-        '-fsanitize=address,undefined', '-I', str(ROOT / 'drivers/Ath12kWifi/include'),
+        *sanitize, '-I', str(ROOT / 'drivers/Ath12kWifi/include'),
         '-I', str(PACKAGE), str(unit), '-o', str(exe),
     ], capture_output=True, text=True)
     if build.returncode != 0:
