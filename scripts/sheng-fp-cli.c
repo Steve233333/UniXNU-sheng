@@ -326,6 +326,25 @@ static int cmd_list(int fd, const char *db_path)
     return 0;
 }
 
+static int bio_get_fids(int fd, uint32_t *fids, uint32_t cap, uint32_t *count_out)
+{
+    uint8_t buf[SHENG_FP_TA_BIO_MIN_SIZE];
+    int32_t st = -1;
+    if (count_out) *count_out = 0;
+    if (ta_cmd_param(fd, SHENG_FP_TA_TARGET_BIO, BIO_CMD_GET_INDICES, 16u, buf, sizeof(buf), &st) != 0)
+        return -1;
+    if (st != 0) {
+        errno = EIO;
+        return -1;
+    }
+    uint32_t count = sheng_fp_get_le32(buf + 0x10);
+    if (count > 5u) count = 5u;
+    for (uint32_t i = 0; i < count && i < cap; ++i)
+        fids[i] = sheng_fp_get_le32(buf + 0x18 + i * 4u);
+    if (count_out) *count_out = count;
+    return 0;
+}
+
 static int cmd_delete(int fd, uint32_t fid, const char *db_path)
 {
     if (ensure_bio_ready(fd, db_path) != 0) return 1;
@@ -737,15 +756,16 @@ static int cmd_identify(int fd, unsigned timeout_ms, const char *db_path)
 {
     if (ensure_bio_ready(fd, db_path) != 0) return 1;
     uint8_t buf[SHENG_FP_TA_BIO_MIN_SIZE];
-    int32_t st = -1;
-    if (ta_cmd_param(fd, SHENG_FP_TA_TARGET_BIO, BIO_CMD_GET_INDICES, 16u, buf, sizeof(buf), &st) != 0 || st != 0) {
-        fprintf(stderr, "get_indices failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
+    uint32_t enrolled = 0;
+    if (bio_get_fids(fd, NULL, 0, &enrolled) != 0) {
+        fprintf(stderr, "get_indices failed\n");
         return 1;
     }
-    if (sheng_fp_get_le32(buf + 0x10) == 0u) {
+    if (enrolled == 0u) {
         fprintf(stderr, "No enrolled fingerprints.\n");
         return 1;
     }
+    int32_t st = -1;
     if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_BEGIN_IDENTIFY, buf, sizeof(buf), &st) != 0 || st != 0) {
         fprintf(stderr, "begin_identify failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
         return 1;
@@ -761,20 +781,48 @@ static int cmd_identify(int fd, unsigned timeout_ms, const char *db_path)
         fprintf(stderr, "identify io error\n");
         return 1;
     }
-    uint32_t matched = sheng_fp_get_le32(buf + 0x30);
-    uint32_t fid = sheng_fp_get_le32(buf + 0x38);
-    if (st == 0 && matched == 1) {
-        printf("MATCH! fid=%u (0x%08x)\n", fid, fid);
-        /* Trigger adaptive template update if TA requests it */
-        int32_t ust = -1;
-        if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY_UPDATE, buf, sizeof(buf), &ust) == 0 &&
-            ust == 0 && sheng_fp_get_le32(buf + 0x10) == 1) {
-            (void)save_encrypted_db(fd, db_path);
-        }
-        return 0;
+    uint8_t reply[SHENG_FP_TA_BIO_MIN_SIZE];
+    memcpy(reply, buf, sizeof(reply));
+    uint32_t decision = sheng_fp_get_le32(reply + 0x30);
+    uint32_t score = sheng_fp_get_le32(reply + 0x34);
+    uint32_t db_slot = sheng_fp_get_le32(reply + 0x38);
+    uint32_t matched_fid = 0;
+    if (st == 0 && decision == 1u) {
+        uint32_t fids[5] = {0};
+        uint32_t count = 0;
+        if (bio_get_fids(fd, fids, 5u, &count) == 0 && count > 0)
+            matched_fid = fids[0];
     }
-    printf("NO MATCH (ta_status=%d, matched=%u, fid=%u)\n", st, matched, fid);
-    dump_words(buf, sizeof(buf), 0x40);
+
+    /* 11/5 ends every status-0 identify session, whether it matched or not. */
+    int32_t ust = -1;
+    int update_ok = 1;
+    uint32_t updated = 0;
+    if (st == 0) {
+        update_ok = 0;
+        if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY_UPDATE, buf, sizeof(buf), &ust) == 0 &&
+            ust == 0) {
+            updated = sheng_fp_get_le32(buf + 0x10);
+            update_ok = 1;
+            if (updated && save_encrypted_db(fd, db_path) != 0) {
+                fprintf(stderr, "template update happened but DB save failed\n");
+                update_ok = 0;
+            }
+        }
+    }
+
+    if (st == 0 && decision == 1u && matched_fid != 0) {
+        printf("MATCH! decision=%u score=%u fid=%u (0x%08x) slot=%u updated=%u\n",
+               decision, score, matched_fid, matched_fid, db_slot, updated);
+        return update_ok ? 0 : 1;
+    }
+    printf("NO MATCH (ta_status=%d, decision=%u, score=%u, slot=%u)\n",
+           st, decision, score, db_slot);
+    if (st == 0 && decision == 1u)
+        fprintf(stderr, "TA reported match but the matched FID could not be resolved\n");
+    if (st == 0 && !update_ok)
+        fprintf(stderr, "identify update/close failed: ta_status=%d (0x%x)\n", ust, (uint32_t)ust);
+    dump_words(reply, sizeof(reply), 0x40);
     return 1;
 }
 

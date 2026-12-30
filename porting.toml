@@ -855,6 +855,16 @@ revision = "a8baa50ca20fe4d87d15ebc0edb8ddfeca6071d7"
 command = "sysctl -n kern.unixnu_disp_diag"
 result = "Xiaomi Pad 6S Pro 12 GiB, macOS 27.3 26C5035r, in a build of an earlier main with the same wake code: touch works after a cold boot, and two display wakes found the scan stopped, reloaded the firmware and received touches again. Lid closing was not tested."
 
+[[area.evidence]]
+kind = "source"
+reference = "drivers/NativeTouchID"
+result = "BIO_IDENTIFY +0x30 is the FPC decision (only 1 is accepted), +0x34 is score, and +0x38 is the matched database slot. The bridge resolves the matched FID from GET_INDICES after the TA moves the matched template to slot 0, finishes every status-0 identify with IDENTIFY_UPDATE, and the daemon accepts only decision 1 while synchronizing stale or missing catacomb identities against the hardware template list."
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/sheng-fp-cli.c"
+result = "CLI identify reports decision, score, slot and a resolved matched FID. It sends IDENTIFY_UPDATE after every status-0 identify, including misses, so a diagnostic miss no longer leaves the TA biometry instance busy and causes 0xf11fc064 on the next operation."
+
 [[area]]
 id = "keyboard"
 status = "device-verified"
